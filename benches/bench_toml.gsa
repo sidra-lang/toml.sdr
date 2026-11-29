@@ -1,0 +1,41 @@
+use std.result.{Ok, Err}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.intToStr
+use std.bench.{bench, blackBox}
+use toml.{parse, stringify}
+
+def buildLargeToml(nEntries: Int): String = {
+    let b = bufNew();
+    bufPushStr(b, "name = \"bench\"\nversion = \"0.1.0\"\n\n[deps]\n");
+    let i = cellNew(0);
+    while (cellGet(i) < nEntries) {
+        let idx = cellGet(i);
+        bufPushStr(b, "pkg_");
+        bufPushStr(b, intToStr(idx));
+        bufPushStr(b, " = { git = \"github.com/geisha-lang/pkg_");
+        bufPushStr(b, intToStr(idx));
+        bufPushStr(b, "\", version = \"0.1.0\" }\n");
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+def main(): Void = {
+    let payload = buildLargeToml(100);
+    let _ = bench("toml parse 100 deps", () -> {
+        match parse(payload) {
+            Ok(v) -> { let _ = blackBox(v); () },
+            Err(_) -> (),
+        }
+    });
+    match parse(payload) {
+        Ok(v) -> {
+            let _ = bench("toml stringify 100 deps", () -> {
+                let _ = blackBox(stringify(v));
+                ()
+            });
+            ()
+        },
+        Err(_) -> (),
+    }
+}

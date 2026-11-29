@@ -1,0 +1,186 @@
+use std.result.{Result, Ok, Err}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.str.{intToStr, floatToStr, strContains, strStartsWith}
+use std.codec.{
+    Value, VBool, VInt, VFloat, VStr, VArr, VObj,
+    succeed, (|>), req, at, str, int, bool, list, map, formatErr
+}
+use parsec.formatParseError
+use toml.{parse, parseNamed, parseError, stringify, toToml, decodeString, patch}
+
+def assertEqStr(name: String, expected: String, actual: String): Void =
+    if (expected == actual) ()
+    else {
+        printLn("FAIL [" + name + "]: expected '" + expected + "', got '" + actual + "'");
+        let _ = 1 / 0;
+        ()
+    }
+
+def assertTrue(name: String, cond: Bool): Void =
+    if (cond) ()
+    else {
+        printLn("FAIL [" + name + "]: expected true");
+        let _ = 1 / 0;
+        ()
+    }
+
+def isErr(r: Result a b): Bool = match r {
+    Err(_) -> true,
+    Ok(_) -> false,
+}
+
+data ManifestSample {
+    MkManifestSample {
+        msName: String,
+        msPort: Int,
+        msDepUrl: String,
+        msOwnsMain: Bool,
+        msExports: List String,
+        msLockSha: String,
+    },
+}
+
+def main(): Void = {
+    // 1. TOML v1.0 parse + canonical stringify + std.codec roundtrip
+    let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/geisha-lang/codec\" = { git = 'github.com/geisha-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
+    let dec = succeed((nm) -> (pt) -> (du) -> (om) -> (ex) -> (ls) -> MkManifestSample {
+        msName: nm, msPort: pt, msDepUrl: du, msOwnsMain: om, msExports: ex, msLockSha: ls
+    })
+        |> req("name", str)
+        |> req("port", int)
+        |> req("deps", at("github.com/geisha-lang/codec", at("git", str)))
+        |> req("target", at("native", at("owns_main", bool)))
+        |> req("target", at("native", at("exports", list(str))))
+        |> req("pkg", map((xs) -> match xs { Cons(h, _) -> h, Nil -> "" }, list(at("sha256", str))));
+
+    match parse(doc) {
+        Err(e) -> assertEqStr("parse_doc", "ok", e),
+        Ok(val) -> {
+            let rt = stringify(val);
+            match decodeString(dec, rt) {
+                Err(de) -> assertEqStr("decode_doc", "ok", formatErr(de)),
+                Ok(ms) -> {
+                    assertEqStr("ms_name", "crema", ms.msName);
+                    assertEqStr("ms_port", "8080", intToStr(ms.msPort));
+                    assertEqStr("ms_dep", "github.com/geisha-lang/codec", ms.msDepUrl);
+                    assertTrue("ms_owns_main", ms.msOwnsMain);
+                    assertEqStr("ms_sha", "9f86d081", ms.msLockSha)
+                },
+            }
+        },
+    };
+
+    // 2. Multiline basic & literal strings, escapes, dates, radix/inf/nan, BOM
+    let bomBuf = bufNew();
+    bufPushByte(bomBuf, 239);
+    bufPushByte(bomBuf, 187);
+    bufPushByte(bomBuf, 191);
+    bufPushStr(bomBuf, "bom_ok = true\n");
+    assertTrue("utf8_bom", match decodeString(at("bom_ok", bool), bufToString(bomBuf)) { Ok(true) -> true, _ -> false });
+    let rich =
+        "multi = \"\"\"\nline1\\\n   line2\n\"\"\"\n"
+        + "lit = '''\nraw\\n\\t'quoted'\n'''\n"
+        + "oct = 0o755\n"
+        + "bin = 0b1010_0101\n"
+        + "dt = 2026-11-29T10:00:00Z\n"
+        + "flt = 1.5e2\n"
+        + "infv = inf\n"
+        + "nanv = nan\n";
+    match parse(rich) {
+        Err(e) -> assertEqStr("parse_rich", "ok", e),
+        Ok(VObj(fs)) -> {
+            assertTrue("rich_ok", match decodeString(at("oct", int), rich) { Ok(493) -> true, _ -> false });
+            assertTrue("bin_ok", match decodeString(at("bin", int), rich) { Ok(165) -> true, _ -> false });
+            assertTrue("dt_ok", match decodeString(at("dt", str), rich) { Ok("2026-11-29T10:00:00Z") -> true, _ -> false });
+            assertTrue("multi_ok", match decodeString(at("multi", str), rich) { Ok("line1line2\n") -> true, _ -> false });
+            assertTrue("lit_ok", match decodeString(at("lit", str), rich) { Ok("raw\\n\\t'quoted'\n") -> true, _ -> false });
+            let _ = fs;
+            ()
+        },
+        _ -> assertTrue("rich_obj", false),
+    };
+
+    // 3. Overflow & syntax error rejection + parsec diagnostics
+    assertTrue("overflow_dec", isErr(parse("x = 18446744073709551616\n")));
+    assertTrue("overflow_hex", isErr(parse("x = 0x1_0000_0000_0000_0000\n")));
+    assertTrue("dup_key", isErr(parse("a = 1\na = 2\n")));
+    assertTrue("missing_eq", isErr(parse("a 1\n")));
+    let diagStr = match parseNamed("geisha.toml", "name = \"ok\"\n[deps\n") {
+        Ok(_) -> "unexpected-ok",
+        Err(e) -> formatParseError(e),
+    };
+    assertTrue("diag_line", strContains(diagStr, "geisha.toml:2:"));
+
+    // 4. Lossless float roundtrip & NaN handling
+    let tiny = 0.0000001;
+    let huge = 1234567890123.5;
+    let nanVal = mathSqrt(-1.0);
+    let rtDoc = stringify(VObj([("a", VFloat(tiny)), ("b", VFloat(huge)), ("c", VFloat(nanVal))]));
+    let tomlRt = match parse(rtDoc) {
+        Ok(VObj(Cons((_, VFloat(a)), Cons((_, VFloat(b)), Cons((_, VFloat(c)), Nil))))) ->
+            floatToBits64(a) == floatToBits64(tiny) && floatToBits64(b) == floatToBits64(huge) && (c != c),
+        _ -> false,
+    };
+    assertTrue("float_nan_rt", tomlRt);
+
+    // 5. Comment-preserving `patch` + idempotency
+    let origToml =
+        "# User custom header comment\n"
+        + "modifiers = [\"option\"]\n\n"
+        + "[layout]\n"
+        + "# Keep golden ratio\n"
+        + "master_ratio = 0.6 # inline note\n"
+        + "obsolete_key = 99\n\n"
+        + "[deps]\n"
+        + "# Core UI\n"
+        + "crema = { git = \"github.com/geisha-lang/crema\", version = \"0.1.0\" }\n\n"
+        + "[rules.app_workspaces]\n"
+        + "\"com.tencent.xinWeChat\" = \"聊天\"\n\n"
+        + "[[rules.float_windows]]\n"
+        + "# WeChat viewer rule\n"
+        + "app = \"com.tencent.xinWeChat\"\n"
+        + "titles = [\"图片\"]\n";
+
+    let targetVal = VObj([
+        ("modifiers", VArr([VStr("option"), VStr("command")])),
+        ("layout", VObj([
+            ("master_ratio", VFloat(0.55)),
+            ("outer_gap", VInt(intToI64(8))),
+        ])),
+        ("deps", VObj([
+            ("crema", VObj([("git", VStr("github.com/geisha-lang/crema")), ("version", VStr("0.2.0"))])),
+            ("objc", VObj([("git", VStr("github.com/geisha-lang/objc.gsa")), ("version", VStr("0.1.0"))])),
+        ])),
+        ("rules", VObj([
+            ("app_workspaces", VObj([
+                ("com.tencent.xinWeChat", VStr("聊天")),
+            ])),
+            ("float_windows", VArr([
+                VObj([("app", VStr("com.tencent.xinWeChat")), ("titles", VArr([VStr("图片"), VStr("视频")]))]),
+                VObj([("app", VStr("com.apple.Finder")), ("titles", VArr([VStr("简介")]))]),
+            ])),
+        ])),
+        ("extra", VObj([("enabled", VBool(true))])),
+    ]);
+
+    match patch(origToml, targetVal) {
+        Err(e) -> assertEqStr("patch_err", "ok", e),
+        Ok(patchedToml) -> {
+            assertTrue("keep_hdr_comment", strContains(patchedToml, "# User custom header comment"));
+            assertTrue("keep_gold_comment", strContains(patchedToml, "# Keep golden ratio"));
+            assertTrue("keep_inline_note", strContains(patchedToml, "master_ratio = 0.55 # inline note"));
+            assertTrue("keep_core_ui", strContains(patchedToml, "# Core UI"));
+            assertTrue("keep_wechat", strContains(patchedToml, "# WeChat viewer rule"));
+            assertTrue("drop_obsolete", !strContains(patchedToml, "obsolete_key"));
+            match parse(patchedToml) {
+                Err(pe) -> assertEqStr("reparse_patched", "ok", pe),
+                Ok(reparsed) -> match patch(patchedToml, reparsed) {
+                    Err(pe2) -> assertEqStr("idemp_patch", "ok", pe2),
+                    Ok(idemp) -> assertEqStr("patch_idempotent", patchedToml, idemp),
+                },
+            }
+        },
+    };
+
+    printLn("PASS [toml]: all specs verified")
+}
