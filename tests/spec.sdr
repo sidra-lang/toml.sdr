@@ -42,13 +42,13 @@ data ManifestSample {
 
 def main(): Void = {
     // 1. TOML v1.0 parse + canonical stringify + std.codec roundtrip
-    let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/geisha-lang/codec\" = { git = 'github.com/geisha-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
+    let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/sidra-lang/codec\" = { git = 'github.com/sidra-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
     let dec = succeed((nm) -> (pt) -> (du) -> (om) -> (ex) -> (ls) -> MkManifestSample {
         msName: nm, msPort: pt, msDepUrl: du, msOwnsMain: om, msExports: ex, msLockSha: ls
     })
         |> req("name", str)
         |> req("port", int)
-        |> req("deps", at("github.com/geisha-lang/codec", at("git", str)))
+        |> req("deps", at("github.com/sidra-lang/codec", at("git", str)))
         |> req("target", at("native", at("owns_main", bool)))
         |> req("target", at("native", at("exports", list(str))))
         |> req("pkg", map((xs) -> match xs { Cons(h, _) -> h, Nil -> "" }, list(at("sha256", str))));
@@ -62,7 +62,7 @@ def main(): Void = {
                 Ok(ms) -> {
                     assertEqStr("ms_name", "crema", ms.msName);
                     assertEqStr("ms_port", "8080", intToStr(ms.msPort));
-                    assertEqStr("ms_dep", "github.com/geisha-lang/codec", ms.msDepUrl);
+                    assertEqStr("ms_dep", "github.com/sidra-lang/codec", ms.msDepUrl);
                     assertTrue("ms_owns_main", ms.msOwnsMain);
                     assertEqStr("ms_sha", "9f86d081", ms.msLockSha)
                 },
@@ -105,11 +105,11 @@ def main(): Void = {
     assertTrue("overflow_hex", isErr(parse("x = 0x1_0000_0000_0000_0000\n")));
     assertTrue("dup_key", isErr(parse("a = 1\na = 2\n")));
     assertTrue("missing_eq", isErr(parse("a 1\n")));
-    let diagStr = match parseNamed("geisha.toml", "name = \"ok\"\n[deps\n") {
+    let diagStr = match parseNamed("sidra.toml", "name = \"ok\"\n[deps\n") {
         Ok(_) -> "unexpected-ok",
         Err(e) -> formatParseError(e),
     };
-    assertTrue("diag_line", strContains(diagStr, "geisha.toml:2:"));
+    assertTrue("diag_line", strContains(diagStr, "sidra.toml:2:"));
 
     // 4. Lossless float roundtrip & NaN handling
     let tiny = 0.0000001;
@@ -133,7 +133,7 @@ def main(): Void = {
         + "obsolete_key = 99\n\n"
         + "[deps]\n"
         + "# Core UI\n"
-        + "crema = { git = \"github.com/geisha-lang/crema\", version = \"0.1.0\" }\n\n"
+        + "crema = { git = \"github.com/sidra-lang/crema\", version = \"0.1.0\" }\n\n"
         + "[rules.app_workspaces]\n"
         + "\"com.tencent.xinWeChat\" = \"聊天\"\n\n"
         + "[[rules.float_windows]]\n"
@@ -148,8 +148,8 @@ def main(): Void = {
             ("outer_gap", VInt(intToI64(8))),
         ])),
         ("deps", VObj([
-            ("crema", VObj([("git", VStr("github.com/geisha-lang/crema")), ("version", VStr("0.2.0"))])),
-            ("objc", VObj([("git", VStr("github.com/geisha-lang/objc.gsa")), ("version", VStr("0.1.0"))])),
+            ("crema", VObj([("git", VStr("github.com/sidra-lang/crema")), ("version", VStr("0.2.0"))])),
+            ("objc", VObj([("git", VStr("github.com/sidra-lang/objc.sdr")), ("version", VStr("0.1.0"))])),
         ])),
         ("rules", VObj([
             ("app_workspaces", VObj([

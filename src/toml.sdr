@@ -1,4 +1,4 @@
-/// Pure-Geisha TOML v1.0 parser, canonical serializer, and span-based
+/// Pure-Sidra TOML v1.0 parser, canonical serializer, and span-based
 /// comment-preserving `patch` (`toml`), built on `parsec` and `std.codec`.
 
 use std.option.{Option, Some, None}

@@ -12,7 +12,7 @@ def buildLargeToml(nEntries: Int): String = {
         let idx = cellGet(i);
         bufPushStr(b, "pkg_");
         bufPushStr(b, intToStr(idx));
-        bufPushStr(b, " = { git = \"github.com/geisha-lang/pkg_");
+        bufPushStr(b, " = { git = \"github.com/sidra-lang/pkg_");
         bufPushStr(b, intToStr(idx));
         bufPushStr(b, "\", version = \"0.1.0\" }\n");
         cellSet(i, idx + 1)
