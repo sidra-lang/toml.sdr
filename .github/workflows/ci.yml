@@ -18,7 +18,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, Wasm32 & Z3 toolchain (Linux)
+      - name: Install Clang, WasmGC & Z3 toolchain (Linux)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
@@ -92,7 +92,7 @@ jobs:
           toml = { path = "$PWD" }
           [target.js]
           exports = ["roundtrip"]
-          [target.wasm32]
+          [target.wasm-gc]
           exports = ["roundtrip"]
           EOF
           cat > "$TMP_SMOKE/src/main.sdr" << 'EOF'
@@ -105,5 +105,5 @@ jobs:
           }
           def main(): Void = print(roundtrip("name = \"sidra\"\n"))
           EOF
-          (cd "$TMP_SMOKE" && sidra build --target js && test "$(node build/toml_smoke.mjs)" = 'name = "sidra"' && sidra build --target wasm32 && test -s build/toml_smoke.wasm)
+          (cd "$TMP_SMOKE" && sidra build --target js && test "$(node build/toml_smoke.mjs)" = 'name = "sidra"' && sidra build --target wasm-gc && test -s build/toml_smoke.wasm)
           rm -rf "$TMP_SMOKE"
