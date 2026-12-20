@@ -1084,7 +1084,7 @@ pub verified def stringify(v: Value): String = {
 }
 
 /// Encode `x` via `std.codec.Encode` and serialize it to canonical TOML text.
-pub verified def toToml(x): forall a. (Encode a) => a -> String =
+pub verified def (Encode a) => toToml(x: a): String =
     stringify(encode(x))
 
 // ---- Span-Based Comment-Preserving Patcher (`patch`) ----
