@@ -8,7 +8,7 @@ Add `toml` to your `sidra.toml`:
 
 ```toml
 [deps]
-toml = { git = "github.com/sidra-lang/toml.sdr", version = "0.1.0" }
+toml = { git = "github.com/sidra-lang/toml.sdr", version = "0.2.2" }
 ```
 
 ## Quick Example
