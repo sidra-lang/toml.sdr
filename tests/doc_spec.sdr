@@ -3,69 +3,69 @@ use std.bytes.{immBytesFromString}
 use std.eff.{runFail}
 use sys.io.{print}
 use toml.{
-    TomlDoc, QueryOut, runQueryOut, parseDoc, parseDocStr,
-    emitPathStr, getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
+  TomlDoc, QueryOut, runQueryOut, parseDoc, parseDocStr,
+  emitPathStr, getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
 }
 
 def assertTrue(cond: Bool, msg: String): Void =
-    if (!cond) panic(f"ASSERTION FAILED: {msg}") else ()
+  if (!cond) panic(f"ASSERTION FAILED: {msg}") else ()
 
 def mustDoc(raw: String): TomlDoc = match parseDocStr(raw) {
-    Ok(d) -> d,
-    Err(e) -> panic(f"expected valid TOML, got error: {e}"),
+  Ok(d) -> d,
+  Err(e) -> panic(f"expected valid TOML, got error: {e}"),
 }
 
 def mustErr(raw: String, label: String): Void = match parseDocStr(raw) {
-    Ok(_) -> panic(f"expected invalid TOML ({label})"),
-    Err(_) -> (),
+  Ok(_) -> panic(f"expected invalid TOML ({label})"),
+  Err(_) -> (),
 }
 
 def main(): Void = {
-    let raw = "# TomlDoc spec test\n"
-        + "title = \"Sidra \\\"v1.0\\\"\\n\\t\\u0041\"\n"
-        + "literal = 'C:\\Users\\sidra\\raw'\n"
-        + "ml_basic = \"\"\"\nHello \\\n   World!\"\"\"\n"
-        + "int_hex = 0xdead_beef\n"
-        + "int_big = 9000000000000000000\n"
-        + "flt = 42.666\n"
-        + "created = 2026-12-30T21:00:00Z\n"
-        + "a.b.c = 99\n"
-        + "inline_tbl = { host = \"localhost\", nested.ok = true }\n"
-        + "\n[[albums]]\nname = \"Born to Run\"\n"
-        + "[[albums.songs]]\nname = \"Jungleland\"\n"
-        + "\n[[albums]]\nname = \"Born in the USA\"\n"
-        + "[[albums.songs]]\nname = \"Glory Days\"\n";
+  let raw = "# TomlDoc spec test\n"
+    + "title = \"Sidra \\\"v1.0\\\"\\n\\t\\u0041\"\n"
+    + "literal = 'C:\\Users\\sidra\\raw'\n"
+    + "ml_basic = \"\"\"\nHello \\\n   World!\"\"\"\n"
+    + "int_hex = 0xdead_beef\n"
+    + "int_big = 9000000000000000000\n"
+    + "flt = 42.666\n"
+    + "created = 2026-12-30T21:00:00Z\n"
+    + "a.b.c = 99\n"
+    + "inline_tbl = { host = \"localhost\", nested.ok = true }\n"
+    + "\n[[albums]]\nname = \"Born to Run\"\n"
+    + "[[albums.songs]]\nname = \"Jungleland\"\n"
+    + "\n[[albums]]\nname = \"Born in the USA\"\n"
+    + "[[albums.songs]]\nname = \"Glory Days\"\n";
 
-    let doc = mustDoc(raw);
-    assertTrue(match runFail(() -> getPathStr(doc, "title")) { Ok(s) -> s == "Sidra \"v1.0\"\n\tA", _ -> false }, "title");
-    assertTrue(match runFail(() -> getPathStr(doc, "ml_basic")) { Ok(s) -> s == "Hello World!", _ -> false }, "ml_basic");
-    assertTrue(match runFail(() -> getPathInt(doc, "int_hex")) { Ok(v) -> v == 3735928559, _ -> false }, "int_hex");
-    assertTrue(match runFail(() -> getPathInt(doc, "int_big")) { Ok(v) -> v == 9000000000000000000, _ -> false }, "int_big");
-    assertTrue(match runFail(() -> getPathFloat(doc, "flt")) { Ok(f) -> f == 42.666, _ -> false }, "exact float");
-    assertTrue(match runFail(() -> getPathInt(doc, "a.b.c")) { Ok(v) -> v == 99, _ -> false }, "dotted key");
-    assertTrue(match runFail(() -> getPathBool(doc, "inline_tbl.nested.ok")) { Ok(v) -> v, _ -> false }, "inline dotted");
-    assertTrue(match runFail(() -> getPathLen(doc, "albums")) { Ok(v) -> v == 2, _ -> false }, "albums len");
-    assertTrue(match runFail(() -> getPathStr(doc, "albums.1.songs.0.name")) { Ok(s) -> s == "Glory Days", _ -> false }, "nested aot");
+  let doc = mustDoc(raw);
+  assertTrue(match runFail(() -> getPathStr(doc, "title")) { Ok(s) -> s == "Sidra \"v1.0\"\n\tA", _ -> false }, "title");
+  assertTrue(match runFail(() -> getPathStr(doc, "ml_basic")) { Ok(s) -> s == "Hello World!", _ -> false }, "ml_basic");
+  assertTrue(match runFail(() -> getPathInt(doc, "int_hex")) { Ok(v) -> v == 3735928559, _ -> false }, "int_hex");
+  assertTrue(match runFail(() -> getPathInt(doc, "int_big")) { Ok(v) -> v == 9000000000000000000, _ -> false }, "int_big");
+  assertTrue(match runFail(() -> getPathFloat(doc, "flt")) { Ok(f) -> f == 42.666, _ -> false }, "exact float");
+  assertTrue(match runFail(() -> getPathInt(doc, "a.b.c")) { Ok(v) -> v == 99, _ -> false }, "dotted key");
+  assertTrue(match runFail(() -> getPathBool(doc, "inline_tbl.nested.ok")) { Ok(v) -> v, _ -> false }, "inline dotted");
+  assertTrue(match runFail(() -> getPathLen(doc, "albums")) { Ok(v) -> v == 2, _ -> false }, "albums len");
+  assertTrue(match runFail(() -> getPathStr(doc, "albums.1.songs.0.name")) { Ok(s) -> s == "Glory Days", _ -> false }, "nested aot");
 
-    let rendered = match runFail(() -> runQueryOut(() -> {
-        QueryOut.text("ok:");
-        emitPathStr(doc, "albums.0.name")
-    })) {
-        Ok(s) -> s,
-        Err(e) -> panic(e),
-    };
-    assertTrue(rendered == "ok:Born to Run", "QueryOut L1");
+  let rendered = match runFail(() -> runQueryOut(() -> {
+    QueryOut.text("ok:");
+    emitPathStr(doc, "albums.0.name")
+  })) {
+    Ok(s) -> s,
+    Err(e) -> panic(e),
+  };
+  assertTrue(rendered == "ok:Born to Run", "QueryOut L1");
 
-    // Verify parseDoc directly on ImmBytes
-    let doc2 = match runFail(() -> parseDoc(immBytesFromString("k = 123\n"))) {
-        Ok(d) -> d,
-        Err(e) -> panic(e),
-    };
-    assertTrue(match runFail(() -> getPathInt(doc2, "k")) { Ok(123) -> true, _ -> false }, "parseDoc");
+  // Verify parseDoc directly on ImmBytes
+  let doc2 = match runFail(() -> parseDoc(immBytesFromString("k = 123\n"))) {
+    Ok(d) -> d,
+    Err(e) -> panic(e),
+  };
+  assertTrue(match runFail(() -> getPathInt(doc2, "k")) { Ok(123) -> true, _ -> false }, "parseDoc");
 
-    mustErr("a = 1\na = 2\n", "dup key");
-    mustErr("[t]\na = 1\n[t]\nb = 2\n", "dup table");
-    mustErr("a = 01\n", "leading zero");
-    mustErr("a = { x = 1 }\na.y = 2\n", "extend inline");
-    print("PASS [toml.doc]: all TomlDoc tests verified\n")
+  mustErr("a = 1\na = 2\n", "dup key");
+  mustErr("[t]\na = 1\n[t]\nb = 2\n", "dup table");
+  mustErr("a = 01\n", "leading zero");
+  mustErr("a = { x = 1 }\na.y = 2\n", "extend inline");
+  print("PASS [toml.doc]: all TomlDoc tests verified\n")
 }

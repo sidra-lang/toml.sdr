@@ -7,149 +7,149 @@ use std.str.{intToStr, floatToStr}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt}
 use toml.doc.{parseDoc}
 use toml.doc_tape.{
-    TomlDoc, NodeKind, KNull, KBool, KInt, KFloat, KStr, KDatetime, KArray, KTable,
-    DtKind, DtOffset, DtLocalDateTime, DtLocalDate, DtLocalTime,
-    QueryOut, ChildVisit, runQueryOut,
-    nodeKindOf, nodeDtKind, nodeKeyStr, nodeIntVal, nodeBoolVal,
-    nodeFloatVal, nodeFloatBits, nodeStrVal, forEachTableChild, forEachArrayChild
+  TomlDoc, NodeKind, KNull, KBool, KInt, KFloat, KStr, KDatetime, KArray, KTable,
+  DtKind, DtOffset, DtLocalDateTime, DtLocalDate, DtLocalTime,
+  QueryOut, ChildVisit, runQueryOut,
+  nodeKindOf, nodeDtKind, nodeKeyStr, nodeIntVal, nodeBoolVal,
+  nodeFloatVal, nodeFloatBits, nodeStrVal, forEachTableChild, forEachArrayChild
 }
 
 def hexDigit(n: Int): Int = if (n < 10) 48 + n else 97 + (n - 10)
 
 def emitJsonStr(s: String): Void / QueryOut = {
-    QueryOut.byte(34);
-    let n = strLen(s);
-    let _ = for (i = 0) {
-        if (i < n) {
-            let b = strByteAt(s, i);
-            let _ = match b {
-                34 -> QueryOut.text("\\\""),
-                92 -> QueryOut.text("\\\\"),
-                8 -> QueryOut.text("\\b"),
-                12 -> QueryOut.text("\\f"),
-                10 -> QueryOut.text("\\n"),
-                13 -> QueryOut.text("\\r"),
-                9 -> QueryOut.text("\\t"),
-                _ ->
-                    if (b < 32) {
-                        QueryOut.text("\\u00");
-                        QueryOut.byte(hexDigit((b >>> 4) & 15));
-                        QueryOut.byte(hexDigit(b & 15))
-                    } else QueryOut.byte(b),
-            };
-            continue(i + 1)
-        } else ()
-    };
-    QueryOut.byte(34)
+  QueryOut.byte(34);
+  let n = strLen(s);
+  let _ = for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      let _ = match b {
+        34 -> QueryOut.text("\\\""),
+        92 -> QueryOut.text("\\\\"),
+        8 -> QueryOut.text("\\b"),
+        12 -> QueryOut.text("\\f"),
+        10 -> QueryOut.text("\\n"),
+        13 -> QueryOut.text("\\r"),
+        9 -> QueryOut.text("\\t"),
+        _ ->
+          if (b < 32) {
+            QueryOut.text("\\u00");
+            QueryOut.byte(hexDigit((b >>> 4) & 15));
+            QueryOut.byte(hexDigit(b & 15))
+          } else QueryOut.byte(b),
+      };
+      continue(i + 1)
+    } else ()
+  };
+  QueryOut.byte(34)
 }
 
 def emitTyped(ty: String, valStr: String): Void / QueryOut = {
-    QueryOut.text("{\"type\":");
-    emitJsonStr(ty);
-    QueryOut.text(",\"value\":");
-    emitJsonStr(valStr);
-    QueryOut.byte(125)
+  QueryOut.text("{\"type\":");
+  emitJsonStr(ty);
+  QueryOut.text(",\"value\":");
+  emitJsonStr(valStr);
+  QueryOut.byte(125)
 }
 
 def formatTomlFloat(doc: TomlDoc, idx: Int): String = {
-    let bits = nodeFloatBits(doc, idx);
-    let absBits = bits & 9223372036854775807;
-    if (absBits == 9218868437227405312) {
-        if (bits < 0) "-inf" else "inf"
-    } else if (absBits > 9218868437227405312) {
-        "nan"
-    } else if (absBits == 0) {
-        if (bits < 0) "-0.0" else "0.0"
-    } else {
-        let f = nodeFloatVal(doc, idx);
-        // Preserve exact integer-valued IEEE-754 floats up to 2^53 (9007199254740992)
-        if (f >= -9007199254740992.0 && f <= 9007199254740992.0) {
-            let iv = floatToInt(f);
-            if (intToFloat(iv) == f) f"{intToStr(iv)}.0"
-            else floatToStr(f)
-        } else floatToStr(f)
-    }
+  let bits = nodeFloatBits(doc, idx);
+  let absBits = bits & 9223372036854775807;
+  if (absBits == 9218868437227405312) {
+    if (bits < 0) "-inf" else "inf"
+  } else if (absBits > 9218868437227405312) {
+    "nan"
+  } else if (absBits == 0) {
+    if (bits < 0) "-0.0" else "0.0"
+  } else {
+    let f = nodeFloatVal(doc, idx);
+    // Preserve exact integer-valued IEEE-754 floats up to 2^53 (9007199254740992)
+    if (f >= -9007199254740992.0 && f <= 9007199254740992.0) {
+      let iv = floatToInt(f);
+      if (intToFloat(iv) == f) f"{intToStr(iv)}.0"
+      else floatToStr(f)
+    } else floatToStr(f)
+  }
 }
 
 def dtTypeName(k: DtKind): String = match k {
-    DtOffset -> "datetime",
-    DtLocalDateTime -> "datetime-local",
-    DtLocalDate -> "date-local",
-    DtLocalTime -> "time-local",
+  DtOffset -> "datetime",
+  DtLocalDateTime -> "datetime-local",
+  DtLocalDate -> "date-local",
+  DtLocalTime -> "time-local",
 }
 
 def collectTableChildren(doc: TomlDoc, tblIdx: Int): Vec Int = {
-    let out: Vec Int = vecNew();
-    match forEachTableChild(doc, tblIdx) {
-        _ -> (),
-        effect ChildVisit.onChild(c) -> {
-            vecPush (out, c);
-            resume (())
-        },
-    };
-    out
+  let out: Vec Int = vecNew();
+  match forEachTableChild(doc, tblIdx) {
+    _ -> (),
+    effect ChildVisit.onChild(c) -> {
+      vecPush (out, c);
+      resume (())
+    },
+  };
+  out
 }
 
 def collectArrayChildren(doc: TomlDoc, arrIdx: Int): Vec Int = {
-    let out: Vec Int = vecNew();
-    match forEachArrayChild(doc, arrIdx) {
-        _ -> (),
-        effect ChildVisit.onChild(c) -> {
-            vecPush (out, c);
-            resume (())
-        },
-    };
-    out
+  let out: Vec Int = vecNew();
+  match forEachArrayChild(doc, arrIdx) {
+    _ -> (),
+    effect ChildVisit.onChild(c) -> {
+      vecPush (out, c);
+      resume (())
+    },
+  };
+  out
 }
 
 def emitNode(doc: TomlDoc, idx: Int): Void / QueryOut = match nodeKindOf(doc, idx) {
-    KNull -> emitTyped("string", ""),
-    KBool -> emitTyped("bool", if (nodeBoolVal(doc, idx)) "true" else "false"),
-    KInt -> emitTyped("integer", intToStr(nodeIntVal(doc, idx))),
-    KFloat -> emitTyped("float", formatTomlFloat(doc, idx)),
-    KStr -> emitTyped("string", nodeStrVal(doc, idx)),
-    KDatetime -> emitTyped(dtTypeName(nodeDtKind(doc, idx)), nodeStrVal(doc, idx)),
-    KArray -> {
-        QueryOut.byte(91);
-        let elems = collectArrayChildren(doc, idx);
-        let n = vecLen(elems);
-        let _ = for (i = 0) {
-            if (i < n) {
-                if (i > 0) QueryOut.byte(44);
-                emitNode(doc, vecAt(elems, i));
-                continue(i + 1)
-            } else ()
-        };
-        QueryOut.byte(93)
-    },
-    KTable -> {
-        QueryOut.byte(123);
-        let entries = collectTableChildren(doc, idx);
-        let n = vecLen(entries);
-        let _ = for (i = 0) {
-            if (i < n) {
-                if (i > 0) QueryOut.byte(44);
-                let ch = vecAt(entries, i);
-                emitJsonStr(nodeKeyStr(doc, ch));
-                QueryOut.byte(58);
-                emitNode(doc, ch);
-                continue(i + 1)
-            } else ()
-        };
-        QueryOut.byte(125)
-    },
+  KNull -> emitTyped("string", ""),
+  KBool -> emitTyped("bool", if (nodeBoolVal(doc, idx)) "true" else "false"),
+  KInt -> emitTyped("integer", intToStr(nodeIntVal(doc, idx))),
+  KFloat -> emitTyped("float", formatTomlFloat(doc, idx)),
+  KStr -> emitTyped("string", nodeStrVal(doc, idx)),
+  KDatetime -> emitTyped(dtTypeName(nodeDtKind(doc, idx)), nodeStrVal(doc, idx)),
+  KArray -> {
+    QueryOut.byte(91);
+    let elems = collectArrayChildren(doc, idx);
+    let n = vecLen(elems);
+    let _ = for (i = 0) {
+      if (i < n) {
+        if (i > 0) QueryOut.byte(44);
+        emitNode(doc, vecAt(elems, i));
+        continue(i + 1)
+      } else ()
+    };
+    QueryOut.byte(93)
+  },
+  KTable -> {
+    QueryOut.byte(123);
+    let entries = collectTableChildren(doc, idx);
+    let n = vecLen(entries);
+    let _ = for (i = 0) {
+      if (i < n) {
+        if (i > 0) QueryOut.byte(44);
+        let ch = vecAt(entries, i);
+        emitJsonStr(nodeKeyStr(doc, ch));
+        QueryOut.byte(58);
+        emitNode(doc, ch);
+        continue(i + 1)
+      } else ()
+    };
+    QueryOut.byte(125)
+  },
 }
 
 def main(): Void = match readStdinAll() {
-    Err(e) -> { eprintLn(e); exit(1) },
-    Ok(raw) -> match runFail(() -> parseDoc(immBytesFromString(raw))) {
-        Err(msg) -> { eprintLn(msg); exit(1) },
-        Ok(doc) -> {
-            let out = runQueryOut(() -> {
-                emitNode(doc, 0);
-                QueryOut.byte(10)
-            });
-            print(out)
-        },
+  Err(e) -> { eprintLn(e); exit(1) },
+  Ok(raw) -> match runFail(() -> parseDoc(immBytesFromString(raw))) {
+    Err(msg) -> { eprintLn(msg); exit(1) },
+    Ok(doc) -> {
+      let out = runQueryOut(() -> {
+        emitNode(doc, 0);
+        QueryOut.byte(10)
+      });
+      print(out)
     },
+  },
 }
