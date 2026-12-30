@@ -1,0 +1,892 @@
+// Encapsulated 8-Byte Compact Flat-Tape DOM for `toml` (`toml.doc_tape`)
+// Zero `Cell`, zero `while`, zero `unsafe`, zero raw `Ptr`.
+// Backed by built-in unboxed `std.vec.Vec` with Z3-verified bit-packing & Bloom kernels.
+use std.bytes.{
+  Bytes, ImmBytes, bytesWithCap, bytesLen, bytesPushByte, bytesPushStr, bytesPushInt,
+  bytesPushImmSlice, bytesToString, bytesGet, bytesSliceToString,
+  immBytesLen, immBytesGet, immBytesSliceToString, immBytesEqStrAt
+}
+use std.eff.{Fail}
+use std.list.{listRev}
+use std.vec.{Vec, vecWithCap, vecLen, vecPush, vecAt, vecSet}
+use toml.doc_cursor.{isAsciiDigit, immSliceEq, immSliceHash}
+
+// ── Public High-Level ADT & Effect Model ─────────────────────────────────────
+
+pub data NodeKind {
+  KNull,
+  KBool,
+  KInt,
+  KFloat,
+  KStr,
+  KDatetime,
+  KArray,
+  KTable,
+} : Eq
+
+pub data DtKind {
+  DtOffset,
+  DtLocalDateTime,
+  DtLocalDate,
+  DtLocalTime,
+} : Eq
+
+pub data QuerySeg {
+  SegKey(String),
+  SegIdx(Int),
+}
+
+pub effect QueryOut {
+  def text(s: String): Void
+  def slice(src: ImmBytes, off: Int, len: Int): Void
+  def num(n: Int): Void
+  def byte(c: Int): Void
+}
+
+pub effect ChildVisit {
+  def onChild(idx: Int): Void
+}
+
+// ── Private Node Tags & Bit-Packing Constants ────────────────────────────────
+
+def TAG_NULL(): Int = 0
+def TAG_BOOL(): Int = 1
+def TAG_INT_INL(): Int = 2
+def TAG_INT_POOL(): Int = 3
+def TAG_FLOAT_POOL(): Int = 4
+def TAG_STR_INL(): Int = 5
+def TAG_STR_EXTRA(): Int = 6
+def TAG_DATETIME(): Int = 8
+def TAG_ARRAY(): Int = 9
+def TAG_TABLE(): Int = 10
+def TAG_ARRAY_IDX(): Int = 11
+def TAG_TABLE_EXT(): Int = 12
+
+def EXTRA_FLAG_ARENA(): Int = 1
+def TBL_FLAG_EXT_ONLY(): Int = 16
+
+def dtKindToBits(k: DtKind): Int = match k {
+  DtOffset -> 0,
+  DtLocalDateTime -> 4,
+  DtLocalDate -> 8,
+  DtLocalTime -> 12,
+}
+
+def bitsToDtKind(flags: Int): DtKind = match flags & 12 {
+  0 -> DtOffset,
+  4 -> DtLocalDateTime,
+  8 -> DtLocalDate,
+  _ -> DtLocalTime,
+}
+
+// ── Z3-Verified Bit-Packing & Bloom Kernels (wired directly) ─────────────────
+
+pub verified def packMeta(keyOff: Int, keyLen: Int, tag: Int): Int
+  requires keyOff >= 0 && keyOff <= 8388607
+  requires keyLen >= 0 && keyLen <= 31
+  requires tag >= 0 && tag <= 15
+  ensures m ->
+  (m & 8388607) == keyOff
+  && ((m >>> 23) & 31) == keyLen
+  && ((m >>> 28) & 15) == tag
+  && (m >>> 32) == 0
+  = keyOff | (keyLen << 23) | (tag << 28)
+
+pub verified def metaKeyOff(node: Int): Int
+  ensures r -> r >= 0 && r <= 8388607 && r == (node & 8388607)
+= node & 8388607
+
+pub verified def metaKeyLen(node: Int): Int
+  ensures r -> r >= 0 && r <= 31 && r == ((node >>> 23) & 31)
+= (node >>> 23) & 31
+
+pub verified def metaTag(node: Int): Int
+  ensures r -> r >= 0 && r <= 15 && r == ((node >>> 28) & 15)
+= (node >>> 28) & 15
+
+pub verified def packNode(meta: Int, payloadU32: Int): Int
+  requires meta >= 0 && meta <= 4294967295
+  ensures n ->
+  (n & 4294967295) == meta
+  && ((n >>> 32) & 4294967295) == (payloadU32 & 4294967295)
+  = meta | (payloadU32 << 32)
+
+pub verified def nodePayloadU32(node: Int): Int
+  ensures r -> r >= 0 && r <= 4294967295 && r == (node >>> 32)
+= node >>> 32
+
+pub verified def nodePayloadI32(node: Int): Int
+  ensures r -> r >= -2147483648 && r <= 2147483647 && r == (node >> 32)
+= node >> 32
+
+pub verified def isInlineInt(v: Int): Bool
+  ensures ok -> ok <==> (v >= -2147483648 && v <= 2147483647)
+= v >= -2147483648 && v <= 2147483647
+
+pub verified def packStrPayload(strOff: Int, strLen: Int): Int
+  requires strOff >= 0 && strOff <= 8388607
+  requires strLen >= 0 && strLen <= 511
+  ensures p ->
+  (p & 8388607) == strOff
+  && ((p >>> 23) & 511) == strLen
+  && (p >>> 32) == 0
+  = strOff | (strLen << 23)
+
+pub verified def strPayloadOff(payloadU32: Int): Int
+  ensures r -> r >= 0 && r <= 8388607 && r == (payloadU32 & 8388607)
+= payloadU32 & 8388607
+
+pub verified def strPayloadLen(payloadU32: Int): Int
+  ensures r -> r >= 0 && r <= 511 && r == ((payloadU32 >>> 23) & 511)
+= (payloadU32 >>> 23) & 511
+
+pub verified def bloomBit(h: Int): Int
+  ensures b -> b != 0 && b == (1 << (h & 63))
+= 1 << (h & 63)
+
+pub verified def bloomMayContain(mask: Int, h: Int): Bool
+  ensures r ->
+  (r <==> ((mask & bloomBit(h)) != 0))
+  && (((mask | bloomBit(h)) & bloomBit(h)) != 0)
+  = (mask & bloomBit(h)) != 0
+
+def packExtra(off: Int, len: Int, flags: Int): Int =
+  (off & 268435455) | ((len & 268435455) << 28) | ((flags & 255) << 56)
+
+def extraOff(e: Int): Int = e & 268435455
+def extraLen(e: Int): Int = (e >>> 28) & 268435455
+def extraFlags(e: Int): Int = (e >>> 56) & 255
+
+// ── Encapsulated Builder & Immutable TomlDoc ─────────────────────────────────
+
+pub data TapeBuilder {
+  src: ImmBytes,
+  nodes: Vec Int,
+  nums: Vec Int,
+  extras: Vec Int,
+  arena: Bytes,
+  arrMeta: Vec Int,
+  arrElems: Vec Int32,
+  tblMeta: Vec Int,
+  extLinks: Vec Int,
+}
+
+pub data TomlDoc {
+  src: ImmBytes,
+  nodes: Vec Int,
+  nums: Vec Int,
+  extras: Vec Int,
+  arena: Bytes,
+  arrMeta: Vec Int,
+  arrElems: Vec Int32,
+  tblMeta: Vec Int,
+  extLinks: Vec Int,
+}
+
+pub def builderNew(src: ImmBytes): TapeBuilder = {
+  let n = immBytesLen(src);
+  TapeBuilder {
+    src,
+    nodes: vecWithCap((n / 11) + 64),
+    nums: vecWithCap((n / 100) + 64),
+    extras: vecWithCap(64),
+    arena: bytesWithCap(256),
+    arrMeta: vecWithCap(24),
+    arrElems: vecWithCap(if (n > 65536) (n / 128) + 64 else 64),
+    tblMeta: vecWithCap(24),
+    extLinks: vecWithCap(24),
+  }
+}
+
+pub def builderNodeCount(b: TapeBuilder): Int = vecLen(b.nodes)
+
+pub def finishDoc(b: TapeBuilder): TomlDoc =
+  TomlDoc {
+    src: b.src,
+    nodes: b.nodes,
+    nums: b.nums,
+    extras: b.extras,
+    arena: b.arena,
+    arrMeta: b.arrMeta,
+    arrElems: b.arrElems,
+    tblMeta: b.tblMeta,
+    extLinks: b.extLinks,
+  }
+
+// ── Arena Construction Helpers ───────────────────────────────────────────────
+
+pub def arenaBegin(b: TapeBuilder): Int = bytesLen(b.arena)
+pub def arenaLen(b: TapeBuilder): Int = bytesLen(b.arena)
+pub def arenaPushByte(b: TapeBuilder, ch: Int): Void = bytesPushByte(b.arena, ch)
+
+pub def arenaPushUtf8(b: TapeBuilder, cp: Int): Void =
+  if (cp <= 127) bytesPushByte(b.arena, cp)
+  else if (cp <= 2047) {
+    bytesPushByte(b.arena, 192 | (cp >>> 6));
+    bytesPushByte(b.arena, 128 | (cp & 63))
+  } else if (cp <= 65535) {
+    bytesPushByte(b.arena, 224 | (cp >>> 12));
+    bytesPushByte(b.arena, 128 | ((cp >>> 6) & 63));
+    bytesPushByte(b.arena, 128 | (cp & 63))
+  } else {
+    bytesPushByte(b.arena, 240 | (cp >>> 18));
+    bytesPushByte(b.arena, 128 | ((cp >>> 12) & 63));
+    bytesPushByte(b.arena, 128 | ((cp >>> 6) & 63));
+    bytesPushByte(b.arena, 128 | (cp & 63))
+  }
+
+// ── Key Hashing & Comparison (Zero-Allocation) ───────────────────────────────
+
+pub def keyHashAt(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool): Int =
+  if (!kArena) immSliceHash(b.src, kOff, kLen)
+  else if (kLen == 0) 0
+  else {
+    let b0 = bytesGet(b.arena, kOff);
+    let bLast = bytesGet(b.arena, kOff + kLen - 1);
+    let bMid = bytesGet(b.arena, kOff + (kLen >>> 1));
+    ((b0 * 31 + bLast) * 31 + bMid) * 31 + kLen
+  }
+
+def bytesEqArena(arena: Bytes, aOff: Int, bOff: Int, len: Int): Bool =
+  for (i = 0) {
+    if (i < len) {
+      if (bytesGet(arena, aOff + i) != bytesGet(arena, bOff + i)) false
+      else continue(i + 1)
+    } else true
+  }
+
+def srcEqArena(src: ImmBytes, sOff: Int, arena: Bytes, aOff: Int, len: Int): Bool =
+  for (i = 0) {
+    if (i < len) {
+      if (immBytesGet(src, sOff + i) != bytesGet(arena, aOff + i)) false
+      else continue(i + 1)
+    } else true
+  }
+
+pub def keysEqAt(b: TapeBuilder, aOff: Int, aLen: Int, aArena: Bool, bOff: Int, bLen: Int, bArena: Bool): Bool =
+  if (aLen != bLen) false
+  else if (!aArena && !bArena) immSliceEq(b.src, aOff, bOff, aLen)
+  else if (aArena && bArena) bytesEqArena(b.arena, aOff, bOff, aLen)
+  else if (aArena) srcEqArena(b.src, bOff, b.arena, aOff, aLen)
+  else srcEqArena(b.src, aOff, b.arena, bOff, aLen)
+
+// ── Internal Low-Level Packing ───────────────────────────────────────────────
+
+def pushNode(b: TapeBuilder, word: Int): Int = {
+  let idx = vecLen(b.nodes);
+  vecPush(b.nodes, word);
+  idx
+}
+
+def pushExtra(b: TapeBuilder, word: Int): Int = {
+  let idx = vecLen(b.extras);
+  vecPush(b.extras, word);
+  idx
+}
+
+def pushNum(b: TapeBuilder, word: Int): Int = {
+  let idx = vecLen(b.nums);
+  vecPush(b.nums, word);
+  idx
+}
+
+def encodeKeyMeta(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, tag: Int): Int =
+  if (!kArena && kOff <= 8388607 && kLen <= 30) packMeta(kOff, kLen, tag)
+  else {
+    let fl = if (kArena) EXTRA_FLAG_ARENA() else 0;
+    let eidx = pushExtra(b, packExtra(kOff, kLen, fl));
+    packMeta(eidx, 31, tag)
+  }
+
+def builderNodeEnd(b: TapeBuilder, idx: Int): Int = {
+  let n = vecAt(b.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY() || tag == TAG_TABLE()) nodePayloadU32(n)
+  else if (tag == TAG_ARRAY_IDX()) vecAt(b.arrMeta, nodePayloadU32(n) * 3)
+  else if (tag == TAG_TABLE_EXT()) vecAt(b.tblMeta, nodePayloadU32(n) * 3)
+  else idx + 1
+}
+
+def builderSetEnd(b: TapeBuilder, idx: Int, endIdx: Int): Void = {
+  let n = vecAt(b.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY() || tag == TAG_TABLE()) {
+    vecSet(b.nodes, idx, packNode(n & 4294967295, endIdx))
+  } else if (tag == TAG_ARRAY_IDX()) {
+    vecSet(b.arrMeta, nodePayloadU32(n) * 3, endIdx)
+  } else if (tag == TAG_TABLE_EXT()) {
+    vecSet(b.tblMeta, nodePayloadU32(n) * 3, endIdx)
+  }
+}
+
+def nodeKeyEqAt(b: TapeBuilder, idx: Int, kOff: Int, kLen: Int, kArena: Bool): Bool = {
+  let n = vecAt(b.nodes, idx);
+  let nkl = metaKeyLen(n);
+  if (nkl < 31) keysEqAt(b, metaKeyOff(n), nkl, false, kOff, kLen, kArena)
+  else {
+    let e = vecAt(b.extras, metaKeyOff(n));
+    keysEqAt(b, extraOff(e), extraLen(e), (extraFlags(e) & EXTRA_FLAG_ARENA()) != 0, kOff, kLen, kArena)
+  }
+}
+
+// ── Public Zero-Allocation TapeBuilder Emitters ──────────────────────────────
+
+pub def emitBool(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, v: Bool): Int =
+  pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_BOOL()), if (v) 1 else 0))
+
+pub def emitInt(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, v: Int): Int =
+  if (isInlineInt(v)) pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_INT_INL()), v))
+  else {
+    let pidx = pushNum(b, v);
+    pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_INT_POOL()), pidx))
+  }
+
+pub def emitFloat(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, f: Float): Int = {
+  let pidx = pushNum(b, floatToBits64(f));
+  pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_FLOAT_POOL()), pidx))
+}
+
+pub def emitStr(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, sOff: Int, sLen: Int, sArena: Bool): Int =
+  if (!sArena && sOff <= 8388607 && sLen <= 511) {
+    pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_STR_INL()), packStrPayload(sOff, sLen)))
+  } else {
+    let fl = if (sArena) EXTRA_FLAG_ARENA() else 0;
+    let eidx = pushExtra(b, packExtra(sOff, sLen, fl));
+    pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_STR_EXTRA()), eidx))
+  }
+
+pub def emitStrFast(b: TapeBuilder, kOff: Int, kLen: Int, sOff: Int, sLen: Int): Void =
+  vecPush(b.nodes, packNode(packMeta(kOff, kLen, TAG_STR_INL()), packStrPayload(sOff, sLen)))
+
+pub def emitIntFast(b: TapeBuilder, kOff: Int, kLen: Int, v: Int): Void =
+  vecPush(b.nodes, packNode(packMeta(kOff, kLen, TAG_INT_INL()), v))
+
+pub def emitBoolFast(b: TapeBuilder, kOff: Int, kLen: Int, v: Bool): Void =
+  vecPush(b.nodes, packNode(packMeta(kOff, kLen, TAG_BOOL()), if (v) 1 else 0))
+
+pub def emitFloatFast(b: TapeBuilder, kOff: Int, kLen: Int, f: Float): Void = {
+  let pidx = vecLen(b.nums);
+  vecPush(b.nums, floatToBits64(f));
+  vecPush(b.nodes, packNode(packMeta(kOff, kLen, TAG_FLOAT_POOL()), pidx))
+}
+
+pub def beginArrayFast(b: TapeBuilder, kOff: Int, kLen: Int): Int = {
+  let idx = vecLen(b.nodes);
+  vecPush(b.nodes, packNode(packMeta(kOff, kLen, TAG_ARRAY()), idx + 1));
+  idx
+}
+
+pub def emitDateTime(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, sOff: Int, sLen: Int, dtKind: DtKind): Int = {
+  let eidx = pushExtra(b, packExtra(sOff, sLen, dtKindToBits(dtKind)));
+  pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_DATETIME()), eidx))
+}
+
+pub def beginTable(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool, flags: Int): Int =
+  if (flags == 0) {
+    let idx = vecLen(b.nodes);
+    let _ = pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_TABLE()), idx + 1));
+    idx
+  } else {
+    let tid = vecLen(b.tblMeta) / 3;
+    let idx = vecLen(b.nodes);
+    vecPush(b.tblMeta, idx + 1);
+    vecPush(b.tblMeta, 0);
+    vecPush(b.tblMeta, flags);
+    let _ = pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_TABLE_EXT()), tid));
+    idx
+  }
+
+pub def endTable(b: TapeBuilder, tblId: Int): Void =
+  builderSetEnd(b, tblId, vecLen(b.nodes))
+
+def ensureTblExt(b: TapeBuilder, tblId: Int, addFlags: Int): Int = {
+  let n = vecAt(b.nodes, tblId);
+  if (metaTag(n) == TAG_TABLE_EXT()) {
+    let tid = nodePayloadU32(n);
+    if (addFlags != 0) {
+      let old = vecAt(b.tblMeta, tid * 3 + 2);
+      vecSet(b.tblMeta, tid * 3 + 2, old | addFlags)
+    };
+    tid
+  } else {
+    let endIdx = nodePayloadU32(n);
+    let tid = vecLen(b.tblMeta) / 3;
+    vecPush(b.tblMeta, endIdx);
+    vecPush(b.tblMeta, 0);
+    vecPush(b.tblMeta, addFlags);
+    let lowMeta = (n & 268435455) | (TAG_TABLE_EXT() << 28);
+    vecSet(b.nodes, tblId, packNode(lowMeta, tid));
+    tid
+  }
+}
+
+pub def tableFlags(b: TapeBuilder, tblId: Int): Int = {
+  let n = vecAt(b.nodes, tblId);
+  if (metaTag(n) == TAG_TABLE_EXT()) vecAt(b.tblMeta, nodePayloadU32(n) * 3 + 2)
+  else 0
+}
+
+pub def setTableFlag(b: TapeBuilder, tblId: Int, flag: Int): Void = {
+  let _ = ensureTblExt(b, tblId, flag);
+  ()
+}
+
+pub def linkExtChild(b: TapeBuilder, tblId: Int, childId: Int): Void = {
+  let tid = ensureTblExt(b, tblId, 0);
+  let oldHead = vecAt(b.tblMeta, tid * 3 + 1);
+  let linkId = (vecLen(b.extLinks) / 2) + 1;
+  vecPush(b.extLinks, childId);
+  vecPush(b.extLinks, oldHead);
+  vecSet(b.tblMeta, tid * 3 + 1, linkId)
+}
+
+pub def beginArray(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool): Int = {
+  let idx = vecLen(b.nodes);
+  let _ = pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_ARRAY()), idx + 1));
+  idx
+}
+
+pub def endArray(b: TapeBuilder, arrId: Int): Void =
+  builderSetEnd(b, arrId, vecLen(b.nodes))
+
+pub def beginIndexedArray(b: TapeBuilder, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let aid = vecLen(b.arrMeta) / 3;
+  let elemStart = vecLen(b.arrElems);
+  let idx = vecLen(b.nodes);
+  vecPush(b.arrMeta, idx + 1);
+  vecPush(b.arrMeta, elemStart);
+  vecPush(b.arrMeta, 0);
+  let _ = pushNode(b, packNode(encodeKeyMeta(b, kOff, kLen, kArena, TAG_ARRAY_IDX()), aid));
+  (idx, aid)
+}
+
+pub def pushIndexedElem(b: TapeBuilder, aid: Int, elemId: Int): Void = {
+  let start = vecAt(b.arrMeta, aid * 3 + 1);
+  let cnt = vecAt(b.arrMeta, aid * 3 + 2);
+  let curLen = vecLen(b.arrElems);
+  if (cnt > 0 && start + cnt != curLen) {
+    // Relocate interleaved/nested array slice to tail so [newStart .. newStart + cnt] stays contiguous
+    let _ = for (i = 0) {
+      if (i < cnt) {
+        vecPush(b.arrElems, vecAt(b.arrElems, start + i));
+        continue(i + 1)
+      } else ()
+    };
+    vecSet(b.arrMeta, aid * 3 + 1, curLen)
+  } else if (cnt == 0 && start != curLen) {
+    vecSet(b.arrMeta, aid * 3 + 1, curLen)
+  };
+  vecPush(b.arrElems, intToI32(elemId));
+  vecSet(b.arrMeta, aid * 3 + 2, cnt + 1)
+}
+
+pub def endIndexedArray(b: TapeBuilder, aid: Int): Void =
+  vecSet(b.arrMeta, aid * 3, vecLen(b.nodes))
+
+pub def isTableNode(b: TapeBuilder, idx: Int): Bool = {
+  let tag = metaTag(vecAt(b.nodes, idx));
+  tag == TAG_TABLE() || tag == TAG_TABLE_EXT()
+}
+
+pub def isArrayNode(b: TapeBuilder, idx: Int): Bool = {
+  let tag = metaTag(vecAt(b.nodes, idx));
+  tag == TAG_ARRAY() || tag == TAG_ARRAY_IDX()
+}
+
+pub def lastArrayElem(b: TapeBuilder, arrId: Int): Int = {
+  let n = vecAt(b.nodes, arrId);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY_IDX()) {
+    let aid = nodePayloadU32(n);
+    let start = vecAt(b.arrMeta, aid * 3 + 1);
+    let cnt = vecAt(b.arrMeta, aid * 3 + 2);
+    if (cnt > 0) i32ToInt(vecAt(b.arrElems, start + cnt - 1)) else -1
+  } else if (tag == TAG_ARRAY()) {
+    let endIdx = nodePayloadU32(n);
+    for (p = arrId + 1, cur = -1) {
+      if (p < endIdx) continue(builderNodeEnd(b, p), p) else cur
+    }
+  } else -1
+}
+
+pub def findTableKeyAt(b: TapeBuilder, tblId: Int, limitIdx: Int, kOff: Int, kLen: Int, kArena: Bool): Int = {
+  let n = vecAt(b.nodes, tblId);
+  let tag = metaTag(n);
+  let extOnly = tag == TAG_TABLE_EXT() && (vecAt(b.tblMeta, nodePayloadU32(n) * 3 + 2) & TBL_FLAG_EXT_ONLY()) != 0;
+  let endIdx = if (limitIdx >= 0) limitIdx else builderNodeEnd(b, tblId);
+  let inlineHit =
+    if (extOnly) -1
+    else for (p = tblId + 1) {
+      if (p < endIdx) {
+        if (nodeKeyEqAt(b, p, kOff, kLen, kArena)) p
+        else continue(builderNodeEnd(b, p))
+      } else -1
+    };
+  if (inlineHit >= 0) inlineHit
+  else if (tag == TAG_TABLE_EXT()) {
+    let tid = nodePayloadU32(n);
+    let head = vecAt(b.tblMeta, tid * 3 + 1);
+    for (link = head) {
+      if (link > 0) {
+        let child = vecAt(b.extLinks, (link - 1) * 2);
+        let nxt = vecAt(b.extLinks, (link - 1) * 2 + 1);
+        if (nodeKeyEqAt(b, child, kOff, kLen, kArena)) child
+        else continue(nxt)
+      } else -1
+    }
+  } else -1
+}
+
+// ── Public TomlDoc Inspection, Traversal & Dotted-Path Query Engine ──────────
+
+pub def nodeEndIdx(doc: TomlDoc, idx: Int): Int = {
+  let n = vecAt(doc.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY() || tag == TAG_TABLE()) nodePayloadU32(n)
+  else if (tag == TAG_ARRAY_IDX()) vecAt(doc.arrMeta, nodePayloadU32(n) * 3)
+  else if (tag == TAG_TABLE_EXT()) vecAt(doc.tblMeta, nodePayloadU32(n) * 3)
+  else idx + 1
+}
+
+pub def nodeKindOf(doc: TomlDoc, idx: Int): NodeKind = {
+  let tag = metaTag(vecAt(doc.nodes, idx));
+  if (tag == TAG_NULL()) KNull
+  else if (tag == TAG_BOOL()) KBool
+  else if (tag == TAG_INT_INL() || tag == TAG_INT_POOL()) KInt
+  else if (tag == TAG_FLOAT_POOL()) KFloat
+  else if (tag == TAG_DATETIME()) KDatetime
+  else if (tag == TAG_ARRAY() || tag == TAG_ARRAY_IDX()) KArray
+  else if (tag == TAG_TABLE() || tag == TAG_TABLE_EXT()) KTable
+  else KStr
+}
+
+pub def nodeDtKind(doc: TomlDoc, idx: Int): DtKind = {
+  let n = vecAt(doc.nodes, idx);
+  let e = vecAt(doc.extras, nodePayloadU32(n));
+  bitsToDtKind(extraFlags(e))
+}
+
+pub def nodeKeyStr(doc: TomlDoc, idx: Int): String = {
+  let n = vecAt(doc.nodes, idx);
+  let klen = metaKeyLen(n);
+  if (klen < 31) immBytesSliceToString(doc.src, metaKeyOff(n), klen)
+  else {
+    let e = vecAt(doc.extras, metaKeyOff(n));
+    let off = extraOff(e);
+    let len = extraLen(e);
+    if ((extraFlags(e) & EXTRA_FLAG_ARENA()) != 0) bytesSliceToString(doc.arena, off, len)
+    else immBytesSliceToString(doc.src, off, len)
+  }
+}
+
+pub def nodeKeyEqStr(doc: TomlDoc, idx: Int, key: String): Bool = {
+  let n = vecAt(doc.nodes, idx);
+  let klen = metaKeyLen(n);
+  let wantLen = strLen(key);
+  if (klen < 31) klen == wantLen && immBytesEqStrAt(doc.src, metaKeyOff(n), key)
+  else {
+    let e = vecAt(doc.extras, metaKeyOff(n));
+    let elen = extraLen(e);
+    if (elen != wantLen) false
+    else {
+      let eoff = extraOff(e);
+      if ((extraFlags(e) & EXTRA_FLAG_ARENA()) != 0) {
+        for (i = 0) {
+          if (i < elen) {
+            if (bytesGet(doc.arena, eoff + i) != strByteAt(key, i)) false
+            else continue(i + 1)
+          } else true
+        }
+      } else immBytesEqStrAt(doc.src, eoff, key)
+    }
+  }
+}
+
+pub def forEachTableChild(doc: TomlDoc, tblIdx: Int): Void / ChildVisit = {
+  let n = vecAt(doc.nodes, tblIdx);
+  let tag = metaTag(n);
+  if (tag == TAG_TABLE() || tag == TAG_TABLE_EXT()) {
+    let extOnly = tag == TAG_TABLE_EXT() && (vecAt(doc.tblMeta, nodePayloadU32(n) * 3 + 2) & TBL_FLAG_EXT_ONLY()) != 0;
+    let endIdx = nodeEndIdx(doc, tblIdx);
+    let _ =
+      if (extOnly) ()
+      else for (p = tblIdx + 1) {
+        if (p < endIdx) {
+          ChildVisit.onChild(p);
+          continue(nodeEndIdx(doc, p))
+        } else ()
+      };
+    if (tag == TAG_TABLE_EXT()) {
+      let tid = nodePayloadU32(n);
+      let head = vecAt(doc.tblMeta, tid * 3 + 1);
+      let rev = for (link = head, acc = Nil) {
+        if (link > 0) {
+          let child = vecAt(doc.extLinks, (link - 1) * 2);
+          let nxt = vecAt(doc.extLinks, (link - 1) * 2 + 1);
+          continue(nxt, Cons(child, acc))
+        } else acc
+      };
+      let _ = for (xs = rev) {
+        match xs {
+          Nil -> (),
+          Cons(child, tl) -> {
+            ChildVisit.onChild(child);
+            continue(tl)
+          },
+        }
+      };
+      ()
+    } else ()
+  }
+}
+
+pub def forEachArrayChild(doc: TomlDoc, arrIdx: Int): Void / ChildVisit = {
+  let n = vecAt(doc.nodes, arrIdx);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY_IDX()) {
+    let aid = nodePayloadU32(n);
+    let start = vecAt(doc.arrMeta, aid * 3 + 1);
+    let cnt = vecAt(doc.arrMeta, aid * 3 + 2);
+    let _ = for (i = 0) {
+      if (i < cnt) {
+        ChildVisit.onChild(i32ToInt(vecAt(doc.arrElems, start + i)));
+        continue(i + 1)
+      } else ()
+    };
+    ()
+  } else if (tag == TAG_ARRAY()) {
+    let endIdx = nodePayloadU32(n);
+    let _ = for (p = arrIdx + 1) {
+      if (p < endIdx) {
+        ChildVisit.onChild(p);
+        continue(nodeEndIdx(doc, p))
+      } else ()
+    };
+    ()
+  }
+}
+
+pub def tableFindKey(doc: TomlDoc, tblIdx: Int, key: String): Option Int = {
+  let n = vecAt(doc.nodes, tblIdx);
+  let tag = metaTag(n);
+  if (tag != TAG_TABLE() && tag != TAG_TABLE_EXT()) None
+  else {
+    let extOnly = tag == TAG_TABLE_EXT() && (vecAt(doc.tblMeta, nodePayloadU32(n) * 3 + 2) & TBL_FLAG_EXT_ONLY()) != 0;
+    let endIdx = nodeEndIdx(doc, tblIdx);
+    let inlineHit =
+      if (extOnly) -1
+      else for (p = tblIdx + 1) {
+        if (p < endIdx) {
+          if (nodeKeyEqStr(doc, p, key)) p else continue(nodeEndIdx(doc, p))
+        } else -1
+      };
+    let hit =
+      if (inlineHit >= 0) inlineHit
+      else if (tag == TAG_TABLE_EXT()) {
+        let tid = nodePayloadU32(n);
+        let head = vecAt(doc.tblMeta, tid * 3 + 1);
+        for (link = head) {
+          if (link > 0) {
+            let child = vecAt(doc.extLinks, (link - 1) * 2);
+            let nxt = vecAt(doc.extLinks, (link - 1) * 2 + 1);
+            if (nodeKeyEqStr(doc, child, key)) child else continue(nxt)
+          } else -1
+        }
+      } else -1;
+    if (hit >= 0) Some(hit) else None
+  }
+}
+
+pub def arrayLenOf(doc: TomlDoc, arrIdx: Int): Int = {
+  let n = vecAt(doc.nodes, arrIdx);
+  let tag = metaTag(n);
+  if (tag == TAG_ARRAY_IDX()) vecAt(doc.arrMeta, nodePayloadU32(n) * 3 + 2)
+  else if (tag == TAG_ARRAY()) {
+    let endIdx = nodePayloadU32(n);
+    for (p = arrIdx + 1, cnt = 0) {
+      if (p < endIdx) continue(nodeEndIdx(doc, p), cnt + 1) else cnt
+    }
+  } else 0
+}
+
+pub def arrayAtIdx(doc: TomlDoc, arrIdx: Int, want: Int): Option Int =
+  if (want < 0) None
+  else {
+    let n = vecAt(doc.nodes, arrIdx);
+    let tag = metaTag(n);
+    if (tag == TAG_ARRAY_IDX()) {
+      let aid = nodePayloadU32(n);
+      let start = vecAt(doc.arrMeta, aid * 3 + 1);
+      let cnt = vecAt(doc.arrMeta, aid * 3 + 2);
+      if (want >= cnt) None
+      else Some(i32ToInt(vecAt(doc.arrElems, start + want)))
+    } else if (tag == TAG_ARRAY()) {
+      let endIdx = nodePayloadU32(n);
+      let res = for (p = arrIdx + 1, i = 0) {
+        if (p < endIdx) {
+          if (i == want) p else continue(nodeEndIdx(doc, p), i + 1)
+        } else -1
+      };
+      if (res >= 0) Some(res) else None
+    } else None
+  }
+
+pub def parseQueryPath(path: String): List QuerySeg = {
+  let n = strLen(path);
+  let rev = for (i = 0, acc = Nil) {
+    if (i >= n) acc
+    else {
+      let endP = for (j = i) {
+        if (j < n && strByteAt(path, j) != 46) continue(j + 1) else j
+      };
+      let isNum = endP > i && for (k = i) {
+        if (k < endP) {
+          if (isAsciiDigit(strByteAt(path, k))) continue(k + 1) else false
+        } else true
+      };
+      let seg =
+        if (isNum) {
+          let idx = for (k = i, v = 0) {
+            if (k < endP) continue(k + 1, v * 10 + (strByteAt(path, k) - 48)) else v
+          };
+          SegIdx(idx)
+        } else SegKey(strSlice(path, i, endP));
+      let nextI = if (endP < n) endP + 1 else n;
+      continue(nextI, Cons(seg, acc))
+    }
+  };
+  listRev(rev)
+}
+
+pub def resolvePath(doc: TomlDoc, path: String): Option Int =
+  if (vecLen(doc.nodes) <= 0) None
+  else {
+    let segs = parseQueryPath(path);
+    for (cur = 0, rest = segs) {
+      match rest {
+        Nil -> Some(cur),
+        Cons(seg, tl) -> match seg {
+          SegKey(k) -> match tableFindKey(doc, cur, k) {
+            Some(child) -> continue(child, tl),
+            None -> None,
+          },
+          SegIdx(idx) -> match arrayAtIdx(doc, cur, idx) {
+            Some(child) -> continue(child, tl),
+            None -> None,
+          },
+        },
+      }
+    }
+  }
+
+pub def nodeIntVal(doc: TomlDoc, idx: Int): Int = {
+  let n = vecAt(doc.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_INT_INL()) nodePayloadI32(n)
+  else if (tag == TAG_INT_POOL()) vecAt(doc.nums, nodePayloadU32(n))
+  else if (tag == TAG_BOOL()) nodePayloadU32(n) & 1
+  else 0
+}
+
+pub def nodeBoolVal(doc: TomlDoc, idx: Int): Bool = {
+  let n = vecAt(doc.nodes, idx);
+  metaTag(n) == TAG_BOOL() && (nodePayloadU32(n) & 1) != 0
+}
+
+pub def nodeFloatVal(doc: TomlDoc, idx: Int): Float = {
+  let n = vecAt(doc.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_FLOAT_POOL()) bits64ToFloat(vecAt(doc.nums, nodePayloadU32(n)))
+  else if (tag == TAG_INT_INL()) intToFloat(nodePayloadI32(n))
+  else if (tag == TAG_INT_POOL()) intToFloat(vecAt(doc.nums, nodePayloadU32(n)))
+  else 0.0
+}
+
+pub def nodeFloatBits(doc: TomlDoc, idx: Int): Int = {
+  let n = vecAt(doc.nodes, idx);
+  if (metaTag(n) == TAG_FLOAT_POOL()) vecAt(doc.nums, nodePayloadU32(n))
+  else floatToBits64(nodeFloatVal(doc, idx))
+}
+
+pub def nodeStrVal(doc: TomlDoc, idx: Int): String = {
+  let n = vecAt(doc.nodes, idx);
+  let tag = metaTag(n);
+  if (tag == TAG_STR_INL()) {
+    let p = nodePayloadU32(n);
+    immBytesSliceToString(doc.src, strPayloadOff(p), strPayloadLen(p))
+  } else if (tag == TAG_STR_EXTRA() || tag == TAG_DATETIME()) {
+    let e = vecAt(doc.extras, nodePayloadU32(n));
+    let off = extraOff(e);
+    let len = extraLen(e);
+    if ((extraFlags(e) & EXTRA_FLAG_ARENA()) != 0) bytesSliceToString(doc.arena, off, len)
+    else immBytesSliceToString(doc.src, off, len)
+  } else ""
+}
+
+pub def emitNodeStr(doc: TomlDoc, idx: Int): Void / QueryOut = {
+  let n = vecAt(doc.nodes, idx);
+  if (metaTag(n) == TAG_STR_INL()) {
+    let p = nodePayloadU32(n);
+    QueryOut.slice(doc.src, strPayloadOff(p), strPayloadLen(p))
+  } else QueryOut.text(nodeStrVal(doc, idx))
+}
+
+pub def emitPathStr(doc: TomlDoc, path: String): Void / { QueryOut, Fail String } =
+  match resolvePath(doc, path) {
+    Some(idx) -> emitNodeStr(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def getPathStr(doc: TomlDoc, path: String): String / Fail String =
+  match resolvePath(doc, path) {
+    Some(idx) -> nodeStrVal(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def getPathInt(doc: TomlDoc, path: String): Int / Fail String =
+  match resolvePath(doc, path) {
+    Some(idx) -> nodeIntVal(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def getPathFloat(doc: TomlDoc, path: String): Float / Fail String =
+  match resolvePath(doc, path) {
+    Some(idx) -> nodeFloatVal(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def getPathBool(doc: TomlDoc, path: String): Bool / Fail String =
+  match resolvePath(doc, path) {
+    Some(idx) -> nodeBoolVal(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def getPathLen(doc: TomlDoc, path: String): Int / Fail String =
+  match resolvePath(doc, path) {
+    Some(idx) -> arrayLenOf(doc, idx),
+    None -> Fail.fail(f"missing path: {path}"),
+  }
+
+pub def runQueryOut(body: () -> Void / { QueryOut | e }): String / e = {
+  let out = bytesWithCap(256);
+  match body() {
+    _ -> (),
+    effect QueryOut.text(s) -> {
+      bytesPushStr (out, s);
+      resume (())
+    },
+    effect QueryOut.slice(src, off, len) -> {
+      bytesPushImmSlice (out, src, off, len);
+      resume (())
+    },
+    effect QueryOut.num(n) -> {
+      bytesPushInt (out, n);
+      resume (())
+    },
+    effect QueryOut.byte(c) -> {
+      bytesPushByte (out, c);
+      resume (())
+    },
+  };
+  bytesToString(out)
+}

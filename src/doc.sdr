@@ -1,0 +1,1079 @@
+// Pure Functional, Zero-Cell TOML v1.0.0 Zero-Copy Document Parser (`toml.doc`)
+// Zero `Cell`, zero `while`, zero `unsafe`, zero raw `Ptr`, zero bit-packing leaks.
+// Internal hot engine is pure `/ {}` (zero L2 `$EffRes` allocation per token) with
+// immutable register-threaded loop state; public API exposes `Fail String` & `Result`.
+use std.bytes.{ImmBytes, immBytesLen, immBytesGet, immBytesFromString}
+use std.eff.{Fail, runFail}
+use std.list.{listRev}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use toml.doc_cursor.{
+  isAsciiDigit, hexNibble, isBareKeyByte, isHorizWs,
+  skipHorizWsAt, scanBareKeyEnd, scanEolPos, scanDqPos, scanSqPos,
+  sliceEqStrAt, findInvalidUtf8, parseFloatRange
+}
+use toml.doc_tape.{
+  TomlDoc, TapeBuilder, DtKind, DtOffset, DtLocalDateTime, DtLocalDate, DtLocalTime,
+  bloomBit, bloomMayContain,
+  builderNew, builderNodeCount, finishDoc,
+  emitBool, emitInt, emitFloat, emitStr, emitDateTime,
+  emitStrFast, emitIntFast, emitBoolFast, emitFloatFast, beginArrayFast,
+  beginTable, endTable, tableFlags, setTableFlag,
+  beginArray, endArray, beginIndexedArray, pushIndexedElem, endIndexedArray,
+  findTableKeyAt, isTableNode, isArrayNode, lastArrayElem, linkExtChild,
+  arenaBegin, arenaLen, arenaPushByte, arenaPushUtf8,
+  keyHashAt, keysEqAt
+}
+
+// ── Table Lifecycle Flags & Key Segment ADT ──────────────────────────────────
+
+def TBL_EXPLICIT(): Int = 1
+def TBL_INLINE(): Int = 2
+def TBL_DOTTED(): Int = 4
+def TBL_SEALED(): Int = 8
+def TBL_EXT_ONLY(): Int = 16
+
+data KeySeg {
+  KeySeg { off: Int, len: Int, inArena: Bool },
+}
+
+// ── Strict Control-Char, Comment & Whitespace Scanners (Pure `/ {}`) ─────────
+
+def isIllegalCtrl(b: Int): Bool =
+  (b >= 0 && b <= 8) || (b >= 10 && b <= 31) || b == 127
+
+def isIllegalMlCtrl(b: Int): Bool =
+  (b >= 0 && b <= 8) || b == 11 || b == 12 || (b >= 14 && b <= 31) || b == 127
+
+def skipCommentAt(src: ImmBytes, n: Int, p0: Int): Int = {
+  let eol = scanEolPos(src, n, p0);
+  let ok = for (p = p0) {
+    if (p < eol) {
+      if (isIllegalCtrl(immBytesGet(src, p))) false else continue(p + 1)
+    } else true
+  };
+  if (ok) eol else -1
+}
+
+def expectLineEndAt(src: ImmBytes, n: Int, p0: Int): Int = {
+  let p1 = skipHorizWsAt(src, n, p0);
+  let p2 =
+    if (p1 < n && immBytesGet(src, p1) == 35) skipCommentAt(src, n, p1 + 1)
+    else p1;
+  if (p2 < 0) -1
+  else if (p2 >= n) n
+  else {
+    let b = immBytesGet(src, p2);
+    if (b == 10) p2 + 1
+    else if (b == 13 && p2 + 1 < n && immBytesGet(src, p2 + 1) == 10) p2 + 2
+    else -1
+  }
+}
+
+def skipWsNlCommentsAt(src: ImmBytes, n: Int, p0: Int): Int =
+  for (p = p0) {
+    if (p >= n) n
+    else {
+      let b = immBytesGet(src, p);
+      if (b == 32 || b == 9 || b == 10) continue(p + 1)
+      else if (b == 13) {
+        if (p + 1 < n && immBytesGet(src, p + 1) == 10) continue(p + 2) else -1
+      } else if (b == 35) {
+        let eol = skipCommentAt(src, n, p + 1);
+        if (eol < 0) -1 else continue(eol)
+      } else p
+    }
+  }
+
+// ── String Parsers (Zero-Alloc Fast Path + Arena Escape Decoding) ────────────
+
+def parseHexCpAt(src: ImmBytes, n: Int, p0: Int, count: Int): Int =
+  if (p0 + count > n) -1
+  else {
+    let cp = for (i = 0, acc = 0) {
+      if (i < count) {
+        let d = hexNibble(immBytesGet(src, p0 + i));
+        if (d < 0) -1 else continue(i + 1, (acc << 4) | d)
+      } else acc
+    };
+    if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) -1 else cp
+  }
+
+def pushEscapeAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, allowLineTrim: Bool): Int =
+  if (p0 >= n) -1
+  else match immBytesGet(src, p0) {
+    34 -> { arenaPushByte(b, 34); p0 + 1 },
+    92 -> { arenaPushByte(b, 92); p0 + 1 },
+    98 -> { arenaPushByte(b, 8); p0 + 1 },
+    102 -> { arenaPushByte(b, 12); p0 + 1 },
+    110 -> { arenaPushByte(b, 10); p0 + 1 },
+    114 -> { arenaPushByte(b, 13); p0 + 1 },
+    116 -> { arenaPushByte(b, 9); p0 + 1 },
+    117 -> {
+      let cp = parseHexCpAt(src, n, p0 + 1, 4);
+      if (cp < 0) -1 else { arenaPushUtf8(b, cp); p0 + 5 }
+    },
+    85 -> {
+      let cp = parseHexCpAt(src, n, p0 + 1, 8);
+      if (cp < 0) -1 else { arenaPushUtf8(b, cp); p0 + 9 }
+    },
+    ch ->
+      if (allowLineTrim && (ch == 32 || ch == 9 || ch == 10 || ch == 13)) {
+        let ws = skipHorizWsAt(src, n, p0);
+        let afterNl =
+          if (ws < n && immBytesGet(src, ws) == 10) ws + 1
+          else if (ws + 1 < n && immBytesGet(src, ws) == 13 && immBytesGet(src, ws + 1) == 10) ws + 2
+          else -1;
+        if (afterNl < 0) -1
+        else for (p = afterNl) {
+          if (p < n) {
+            let k = immBytesGet(src, p);
+            if (k == 32 || k == 9 || k == 10) continue(p + 1)
+            else if (k == 13 && p + 1 < n && immBytesGet(src, p + 1) == 10) continue(p + 2)
+            else p
+          } else n
+        }
+      } else -1,
+  }
+
+def hasNoDel(src: ImmBytes, start: Int, endPos: Int): Bool =
+  for (p = start) {
+    if (p < endPos) {
+      if (immBytesGet(src, p) == 127) false else continue(p + 1)
+    } else true
+  }
+
+// Returns (sOff, sLen, inArena, nextPos); nextPos < 0 on error
+def parseBasicStrAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+  let stop = scanDqPos(src, n, p0);
+  if (stop >= n) (0, 0, false, -1)
+  else {
+    let ch = immBytesGet(src, stop);
+    if (ch == 34) {
+      if (hasNoDel(src, p0, stop)) (p0, stop - p0, false, stop + 1)
+      else (0, 0, false, -1)
+    } else if (ch == 92 || ch == 9) {
+      let aStart = arenaBegin(b);
+      let nextP = for (p = p0) {
+        let s = scanDqPos(src, n, p);
+        if (s >= n || !hasNoDel(src, p, s)) -1
+        else {
+          let _ = for (k = p) {
+            if (k < s) { arenaPushByte(b, immBytesGet(src, k)); continue(k + 1) } else ()
+          };
+          let c = immBytesGet(src, s);
+          if (c == 34) s + 1
+          else if (c == 9) { arenaPushByte(b, 9); continue(s + 1) }
+          else if (c == 92) {
+            let np = pushEscapeAt(b, src, n, s + 1, false);
+            if (np < 0) -1 else continue(np)
+          } else -1
+        }
+      };
+      if (nextP < 0) (0, 0, false, -1)
+      else (aStart, arenaLen(b) - aStart, true, nextP)
+    } else (0, 0, false, -1)
+  }
+}
+
+def parseMlBasicStrAt(b: TapeBuilder, src: ImmBytes, n: Int, pStart: Int): (Int, Int, Bool, Int) = {
+  let p0 =
+    if (pStart < n && immBytesGet(src, pStart) == 10) pStart + 1
+    else if (pStart + 1 < n && immBytesGet(src, pStart) == 13 && immBytesGet(src, pStart + 1) == 10) pStart + 2
+    else pStart;
+  let aStart = arenaBegin(b);
+  let nextP = for (p = p0) {
+    if (p >= n) -1
+    else {
+      let ch = immBytesGet(src, p);
+      if (ch == 34 && p + 2 < n && immBytesGet(src, p + 1) == 34 && immBytesGet(src, p + 2) == 34) {
+        let qRun = for (q = 3) {
+          if (p + q < n && immBytesGet(src, p + q) == 34) continue(q + 1) else q
+        };
+        if (qRun > 5) -1
+        else {
+          let extra = qRun - 3;
+          let _ = for (i = 0) { if (i < extra) { arenaPushByte(b, 34); continue(i + 1) } else () };
+          p + qRun
+        }
+      } else if (ch == 92) {
+        let np = pushEscapeAt(b, src, n, p + 1, true);
+        if (np < 0) -1 else continue(np)
+      } else if (ch == 13) {
+        if (p + 1 < n && immBytesGet(src, p + 1) == 10) {
+          arenaPushByte(b, 10);
+          continue(p + 2)
+        } else -1
+      } else if (isIllegalMlCtrl(ch)) -1
+      else {
+        arenaPushByte(b, ch);
+        continue(p + 1)
+      }
+    }
+  };
+  if (nextP < 0) (0, 0, false, -1)
+  else (aStart, arenaLen(b) - aStart, true, nextP)
+}
+
+def parseLitStrAt(src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+  let stop = scanSqPos(src, n, p0);
+  if (stop >= n || immBytesGet(src, stop) != 39) (0, 0, false, -1)
+  else {
+    let ok = for (p = p0) {
+      if (p < stop) {
+        if (isIllegalCtrl(immBytesGet(src, p))) false else continue(p + 1)
+      } else true
+    };
+    if (ok) (p0, stop - p0, false, stop + 1) else (0, 0, false, -1)
+  }
+}
+
+def parseMlLitStrAt(b: TapeBuilder, src: ImmBytes, n: Int, pStart: Int): (Int, Int, Bool, Int) = {
+  let p0 =
+    if (pStart < n && immBytesGet(src, pStart) == 10) pStart + 1
+    else if (pStart + 1 < n && immBytesGet(src, pStart) == 13 && immBytesGet(src, pStart + 1) == 10) pStart + 2
+    else pStart;
+  let aStart = arenaBegin(b);
+  let nextP = for (p = p0) {
+    if (p >= n) -1
+    else {
+      let ch = immBytesGet(src, p);
+      if (ch == 39 && p + 2 < n && immBytesGet(src, p + 1) == 39 && immBytesGet(src, p + 2) == 39) {
+        let qRun = for (q = 3) {
+          if (p + q < n && immBytesGet(src, p + q) == 39) continue(q + 1) else q
+        };
+        if (qRun > 5) -1
+        else {
+          let extra = qRun - 3;
+          let _ = for (i = 0) { if (i < extra) { arenaPushByte(b, 39); continue(i + 1) } else () };
+          p + qRun
+        }
+      } else if (ch == 13) {
+        if (p + 1 < n && immBytesGet(src, p + 1) == 10) {
+          arenaPushByte(b, 10);
+          continue(p + 2)
+        } else -1
+      } else if (isIllegalMlCtrl(ch)) -1
+      else {
+        arenaPushByte(b, ch);
+        continue(p + 1)
+      }
+    }
+  };
+  if (nextP < 0) (0, 0, false, -1)
+  else (aStart, arenaLen(b) - aStart, true, nextP)
+}
+
+// ── Strict RFC 3339 DateTime & Numeric Parsers (Pure `/ {}`) ─────────────────
+
+def isValDelim(b: Int): Bool =
+  b < 0 || b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125
+
+def parseFixedDigits(src: ImmBytes, pos: Int, endPos: Int, count: Int): Int =
+  if (pos + count > endPos) -1
+  else for (i = 0, acc = 0) {
+    if (i < count) {
+      let b = immBytesGet(src, pos + i);
+      if (isAsciiDigit(b)) continue(i + 1, acc * 10 + (b - 48)) else -1
+    } else acc
+  }
+
+def daysInMonth(year: Int, month: Int): Int = match month {
+  1 -> 31,
+  2 -> if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) 29 else 28,
+  3 -> 31,
+  4 -> 30,
+  5 -> 31,
+  6 -> 30,
+  7 -> 31,
+  8 -> 31,
+  9 -> 30,
+  10 -> 31,
+  11 -> 30,
+  12 -> 31,
+  _ -> 0,
+}
+
+def validateTimeEnd(src: ImmBytes, pos: Int, n: Int): Int =
+  if (pos + 8 > n || immBytesGet(src, pos + 2) != 58 || immBytesGet(src, pos + 5) != 58) -1
+  else {
+    let hh = parseFixedDigits(src, pos, n, 2);
+    let mm = parseFixedDigits(src, pos + 3, n, 2);
+    let ss = parseFixedDigits(src, pos + 6, n, 2);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) -1
+    else {
+      let pFrac = pos + 8;
+      if (pFrac < n && immBytesGet(src, pFrac) == 46) {
+        let pEnd = for (p = pFrac + 1) {
+          if (p < n && isAsciiDigit(immBytesGet(src, p))) continue(p + 1) else p
+        };
+        if (pEnd > pFrac + 1) pEnd else -1
+      } else pFrac
+    }
+  }
+
+// Returns (dtKindCode: 0..3 or -1 if not datetime, endPos)
+def tryScanDateTime(src: ImmBytes, n: Int, p0: Int): (Int, Int) =
+  if (p0 + 8 <= n && immBytesGet(src, p0 + 2) == 58 && immBytesGet(src, p0 + 5) == 58) {
+    let pEnd = validateTimeEnd(src, p0, n);
+    if (pEnd > 0 && isValDelim(if (pEnd < n) immBytesGet(src, pEnd) else -1)) (3, pEnd)
+    else (-1, p0)
+  } else if (p0 + 10 <= n && immBytesGet(src, p0 + 4) == 45 && immBytesGet(src, p0 + 7) == 45) {
+    let yr = parseFixedDigits(src, p0, n, 4);
+    let mo = parseFixedDigits(src, p0 + 5, n, 2);
+    let dy = parseFixedDigits(src, p0 + 8, n, 2);
+    if (yr < 0 || mo < 1 || mo > 12 || dy < 1 || dy > daysInMonth(yr, mo)) (-1, p0)
+    else {
+      let p10 = p0 + 10;
+      let sep = if (p10 < n) immBytesGet(src, p10) else -1;
+      let hasTime =
+        (sep == 84 || sep == 116 || sep == 32)
+        && p10 + 9 <= n
+        && isAsciiDigit(immBytesGet(src, p10 + 1))
+        && isAsciiDigit(immBytesGet(src, p10 + 2))
+        && immBytesGet(src, p10 + 3) == 58;
+      if (!hasTime) {
+        if (isValDelim(sep)) (2, p10) else (-1, p0)
+      } else {
+        let pTime = validateTimeEnd(src, p10 + 1, n);
+        if (pTime < 0) (-1, p0)
+        else {
+          let tz = if (pTime < n) immBytesGet(src, pTime) else -1;
+          if (tz == 90 || tz == 122) {
+            let pEnd = pTime + 1;
+            if (isValDelim(if (pEnd < n) immBytesGet(src, pEnd) else -1)) (0, pEnd)
+            else (-1, p0)
+          } else if (tz == 43 || tz == 45) {
+            if (pTime + 6 <= n && immBytesGet(src, pTime + 3) == 58) {
+              let oh = parseFixedDigits(src, pTime + 1, n, 2);
+              let om = parseFixedDigits(src, pTime + 4, n, 2);
+              let pEnd = pTime + 6;
+              if (oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+                && isValDelim(if (pEnd < n) immBytesGet(src, pEnd) else -1))(0, pEnd)
+              else (-1, p0)
+            } else (-1, p0)
+          } else if (isValDelim(tz)) (1, pTime)
+          else (-1, p0)
+        }
+      }
+    }
+  } else (-1, p0)
+
+def codeToDtKind(code: Int): DtKind = match code {
+  0 -> DtOffset,
+  1 -> DtLocalDateTime,
+  2 -> DtLocalDate,
+  _ -> DtLocalTime,
+}
+
+def validDigitRun(src: ImmBytes, start: Int, endPos: Int, allowLeadingZero: Bool): Bool =
+  if (start >= endPos) false
+  else {
+    let first = immBytesGet(src, start);
+    if (!isAsciiDigit(first)) false
+    else if (!allowLeadingZero && first == 48 && start + 1 < endPos) false
+    else {
+      let (ok, lastUs) = for (p = start + 1, prevUs = false) {
+        if (p < endPos) {
+          let ch = immBytesGet(src, p);
+          if (ch == 95) {
+            if (prevUs) (false, true) else continue(p + 1, true)
+          } else if (isAsciiDigit(ch)) continue(p + 1, false)
+          else (false, false)
+        } else (true, prevUs)
+      };
+      ok && !lastUs
+    }
+  }
+
+def parseRadixIntStrict(src: ImmBytes, start: Int, endPos: Int, base: Int): (Bool, Int) =
+  if (start >= endPos) (false, 0)
+  else {
+    let maxDiv = 9223372036854775807 / base;
+    let maxRem = 9223372036854775807 % base;
+    let (ok, acc, lastUs, cnt) = for (p = start, v = 0, prevUs = true, digits = 0) {
+      if (p < endPos) {
+        let ch = immBytesGet(src, p);
+        if (ch == 95) {
+          if (prevUs) (false, 0, true, 0) else continue(p + 1, v, true, digits)
+        } else {
+          let d = hexNibble(ch);
+          if (d < 0 || d >= base) (false, 0, false, 0)
+          else if (v > maxDiv || (v == maxDiv && d > maxRem)) (false, 0, false, 0)
+          else continue(p + 1, v * base + d, false, digits + 1)
+        }
+      } else (true, v, prevUs, digits)
+    };
+    if (ok && cnt > 0 && !lastUs) (true, acc) else (false, 0)
+  }
+
+def parseDecIntStrict(src: ImmBytes, start: Int, endPos: Int): (Bool, Int) = {
+  let neg = start < endPos && immBytesGet(src, start) == 45;
+  let d0 = if (start < endPos && (immBytesGet(src, start) == 45 || immBytesGet(src, start) == 43)) start + 1 else start;
+  if (!validDigitRun(src, d0, endPos, false)) (false, 0)
+  else {
+    let minLimit = if (neg) (-9223372036854775807 - 1) else -9223372036854775807;
+    let minDiv10 = minLimit / 10;
+    let minRem10 = minLimit % 10;
+    let (ok, negAcc) = for (p = d0, acc = 0) {
+      if (p < endPos) {
+        let ch = immBytesGet(src, p);
+        if (ch == 95) continue(p + 1, acc)
+        else {
+          let d = ch - 48;
+          if (acc < minDiv10 || (acc == minDiv10 && (-d) < minRem10)) (false, 0)
+          else continue(p + 1, acc * 10 - d)
+        }
+      } else (true, acc)
+    };
+    if (ok) (true, if (neg) negAcc else -negAcc) else (false, 0)
+  }
+}
+
+def validFloatStrict(src: ImmBytes, start: Int, endPos: Int): Bool = {
+  let d0 = if (start < endPos && (immBytesGet(src, start) == 45 || immBytesGet(src, start) == 43)) start + 1 else start;
+  let dotPos = for (p = d0) {
+    if (p < endPos && immBytesGet(src, p) != 46 && immBytesGet(src, p) != 101 && immBytesGet(src, p) != 69) {
+      continue(p + 1)
+    } else p
+  };
+  if (!validDigitRun(src, d0, dotPos, false)) false
+  else {
+    let (okFrac, afterFrac) =
+      if (dotPos < endPos && immBytesGet(src, dotPos) == 46) {
+        let expPos = for (p = dotPos + 1) {
+          if (p < endPos && immBytesGet(src, p) != 101 && immBytesGet(src, p) != 69) continue(p + 1) else p
+        };
+        (validDigitRun(src, dotPos + 1, expPos, true), expPos)
+      } else (true, dotPos);
+    if (!okFrac) false
+    else if (afterFrac < endPos) {
+      let ep0 = afterFrac + 1;
+      let ep1 = if (ep0 < endPos && (immBytesGet(src, ep0) == 45 || immBytesGet(src, ep0) == 43)) ep0 + 1 else ep0;
+      validDigitRun(src, ep1, endPos, true)
+    } else true
+  }
+}
+
+// ── Value, Array & Inline Table Parsers (Zero-Alloc Hot Paths) ───────────────
+
+def parseBareScalarAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let c0 = immBytesGet(src, p0);
+  // Ultra-fast integer/float digit path (95% of numeric config values!)
+  if (c0 >= 48 && c0 <= 57) {
+    // Fast check for simple non-zero decimal int or simple float before datetime/radix fallback
+    if (c0 != 48 && p0 + 1 < n) {
+      let (acc, p1) = for (p = p0 + 1, v = c0 - 48) {
+        if (p < n) {
+          let ch = immBytesGet(src, p);
+          if (isAsciiDigit(ch) && p - p0 < 18) continue(p + 1, v * 10 + (ch - 48))
+          else (v, p)
+        } else (v, p)
+      };
+      let after = if (p1 < n) immBytesGet(src, p1) else -1;
+      if (isValDelim(after)) {
+        (emitInt(b, kOff, kLen, kArena, acc), p1)
+      } else if (after == 46 && p1 + 1 < n && isAsciiDigit(immBytesGet(src, p1 + 1))) {
+        let (fMant, fCnt, fp) = for (p = p1 + 1, m = acc, fc = 0) {
+          if (p < n) {
+            let ch = immBytesGet(src, p);
+            if (isAsciiDigit(ch) && fc < 4 && (p - p0) < 16) continue(p + 1, m * 10 + (ch - 48), fc + 1)
+            else (m, fc, p)
+          } else (m, fc, p)
+        };
+        let afterF = if (fp < n) immBytesGet(src, fp) else -1;
+        if (isValDelim(afterF)) {
+          let f =
+            if (fCnt == 1) intToFloat(fMant) / 10.0
+            else if (fCnt == 2) intToFloat(fMant) / 100.0
+            else if (fCnt == 3) intToFloat(fMant) / 1000.0
+            else parseFloatRange(src, p0, fp, false);
+          (emitFloat(b, kOff, kLen, kArena, f), fp)
+        } else parseBareScalarGeneral(b, src, n, p0, kOff, kLen, kArena)
+      } else parseBareScalarGeneral(b, src, n, p0, kOff, kLen, kArena)
+    } else parseBareScalarGeneral(b, src, n, p0, kOff, kLen, kArena)
+  } else if (c0 == 116 && p0 + 4 <= n && sliceEqStrAt(src, p0, 4, "true") && isValDelim(if (p0 + 4 < n) immBytesGet(src, p0 + 4) else -1)) {
+    (emitBool(b, kOff, kLen, kArena, true), p0 + 4)
+  } else if (c0 == 102 && p0 + 5 <= n && sliceEqStrAt(src, p0, 5, "false") && isValDelim(if (p0 + 5 < n) immBytesGet(src, p0 + 5) else -1)) {
+    (emitBool(b, kOff, kLen, kArena, false), p0 + 5)
+  } else parseBareScalarGeneral(b, src, n, p0, kOff, kLen, kArena)
+}
+
+def parseBareScalarGeneral(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let (dtCode, dtEnd) = tryScanDateTime(src, n, p0);
+  if (dtCode >= 0) {
+    (emitDateTime(b, kOff, kLen, kArena, p0, dtEnd - p0, codeToDtKind(dtCode)), dtEnd)
+  } else {
+    let endPos = for (p = p0) {
+      if (p < n && !isValDelim(immBytesGet(src, p))) continue(p + 1) else p
+    };
+    let tlen = endPos - p0;
+    if (tlen <= 0) (-1, -1)
+    else if (sliceEqStrAt(src, p0, tlen, "inf") || sliceEqStrAt(src, p0, tlen, "+inf")) {
+      (emitFloat(b, kOff, kLen, kArena, 1.0 / 0.0), endPos)
+    } else if (sliceEqStrAt(src, p0, tlen, "-inf")) {
+      (emitFloat(b, kOff, kLen, kArena, -1.0 / 0.0), endPos)
+    } else if (sliceEqStrAt(src, p0, tlen, "nan") || sliceEqStrAt(src, p0, tlen, "+nan") || sliceEqStrAt(src, p0, tlen, "-nan")) {
+      (emitFloat(b, kOff, kLen, kArena, 0.0 / 0.0), endPos)
+    } else {
+      let b0 = immBytesGet(src, p0);
+      let b1 = if (tlen >= 2) immBytesGet(src, p0 + 1) else -1;
+      if (b0 == 48 && (b1 == 120 || b1 == 111 || b1 == 98)) {
+        let base = if (b1 == 120) 16 else if (b1 == 111) 8 else 2;
+        let (ok, val) = parseRadixIntStrict(src, p0 + 2, endPos, base);
+        if (ok) (emitInt(b, kOff, kLen, kArena, val), endPos) else (-1, -1)
+      } else {
+        let isFlt = for (p = p0) {
+          if (p < endPos) {
+            let ch = immBytesGet(src, p);
+            if (ch == 46 || ch == 101 || ch == 69) true else continue(p + 1)
+          } else false
+        };
+        if (isFlt) {
+          if (validFloatStrict(src, p0, endPos)) {
+            (emitFloat(b, kOff, kLen, kArena, parseFloatRange(src, p0, endPos, true)), endPos)
+          } else (-1, -1)
+        } else {
+          let (ok, val) = parseDecIntStrict(src, p0, endPos);
+          if (ok) (emitInt(b, kOff, kLen, kArena, val), endPos) else (-1, -1)
+        }
+      }
+    }
+  }
+}
+
+def parseKeySegAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (Int, Int, Bool, Int) = {
+  let p = skipHorizWsAt(src, n, p0);
+  if (p >= n) (0, 0, false, -1)
+  else {
+    let ch = immBytesGet(src, p);
+    if (ch == 34) parseBasicStrAt(b, src, n, p + 1)
+    else if (ch == 39) parseLitStrAt(src, n, p + 1)
+    else if (isBareKeyByte(ch)) {
+      let endP = scanBareKeyEnd(src, n, p + 1);
+      (p, endP - p, false, endP)
+    } else (0, 0, false, -1)
+  }
+}
+
+def parseDottedKeyAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int): (List KeySeg, Int) = {
+  let (kOff, kLen, kArena, p1) = parseKeySegAt(b, src, n, p0);
+  if (p1 < 0) (Nil, -1)
+  else {
+    let first = KeySeg { off: kOff, len: kLen, inArena: kArena };
+    let (rev, pEnd) = for (p = p1, acc = Cons(first, Nil)) {
+      let ws = skipHorizWsAt(src, n, p);
+      if (ws < n && immBytesGet(src, ws) == 46) {
+        let (so, sl, sa, pNext) = parseKeySegAt(b, src, n, ws + 1);
+        if (pNext < 0) (Nil, -1)
+        else continue(pNext, Cons(KeySeg { off: so, len: sl, inArena: sa }, acc))
+      } else (acc, ws)
+    };
+    if (pEnd < 0) (Nil, -1) else (listRev(rev), pEnd)
+  }
+}
+
+def parseValueAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let p = skipHorizWsAt(src, n, p0);
+  if (p >= n) (-1, -1)
+  else {
+    let ch = immBytesGet(src, p);
+    if (ch == 34) {
+      let (sOff, sLen, sArena, np) =
+        if (p + 2 < n && immBytesGet(src, p + 1) == 34 && immBytesGet(src, p + 2) == 34) {
+          parseMlBasicStrAt(b, src, n, p + 3)
+        } else parseBasicStrAt(b, src, n, p + 1);
+      if (np < 0) (-1, -1) else (emitStr(b, kOff, kLen, kArena, sOff, sLen, sArena), np)
+    } else if (ch == 39) {
+      let (sOff, sLen, sArena, np) =
+        if (p + 2 < n && immBytesGet(src, p + 1) == 39 && immBytesGet(src, p + 2) == 39) {
+          parseMlLitStrAt(b, src, n, p + 3)
+        } else parseLitStrAt(src, n, p + 1);
+      if (np < 0) (-1, -1) else (emitStr(b, kOff, kLen, kArena, sOff, sLen, sArena), np)
+    } else if (ch == 91) {
+      parseArrayAt(b, src, n, p + 1, kOff, kLen, kArena)
+    } else if (ch == 123) {
+      parseInlineTableAt(b, src, n, p + 1, kOff, kLen, kArena)
+    } else {
+      parseBareScalarAt(b, src, n, p, kOff, kLen, kArena)
+    }
+  }
+}
+
+def parseArrayAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let arrId = beginArray(b, kOff, kLen, kArena);
+  let p1 = skipWsNlCommentsAt(src, n, p0);
+  if (p1 < 0) (-1, -1)
+  else if (p1 < n && immBytesGet(src, p1) == 93) {
+    endArray(b, arrId);
+    (arrId, p1 + 1)
+  } else {
+    let pEnd = for (p = p1) {
+      let (_, pVal) = parseValueAt(b, src, n, p, 0, 0, false);
+      if (pVal < 0) -1
+      else {
+        let pWs = skipWsNlCommentsAt(src, n, pVal);
+        if (pWs < 0 || pWs >= n) -1
+        else {
+          let ch = immBytesGet(src, pWs);
+          if (ch == 44) {
+            let pNext = skipWsNlCommentsAt(src, n, pWs + 1);
+            if (pNext < 0) -1
+            else if (pNext < n && immBytesGet(src, pNext) == 93) pNext + 1
+            else continue(pNext)
+          } else if (ch == 93) pWs + 1
+          else -1
+        }
+      }
+    };
+    if (pEnd < 0) (-1, -1)
+    else {
+      endArray(b, arrId);
+      (arrId, pEnd)
+    }
+  }
+}
+
+// Insert a dotted-key path cleanly into a CLOSED table (linked via `extLinks` so
+// grandchildren NEVER leak into any parent's contiguous inline node range!).
+def insertDottedIntoClosed(b: TapeBuilder, src: ImmBytes, n: Int, tblId: Int, segs: List KeySeg, pVal: Int, isInlineScope: Bool): Int =
+  match segs {
+    Nil -> -1,
+    Cons(KeySeg { off, len, inArena }, Nil) -> {
+      let flags = tableFlags(b, tblId);
+      if ((flags & TBL_INLINE()) != 0 && !isInlineScope) -1
+      else if (findTableKeyAt(b, tblId, -1, off, len, inArena) >= 0) -1
+      else {
+        let (childId, pNext) = parseValueAt(b, src, n, pVal, off, len, inArena);
+        if (pNext < 0) -1
+        else {
+          linkExtChild(b, tblId, childId);
+          pNext
+        }
+      }
+    },
+    Cons(KeySeg { off, len, inArena }, rest) -> {
+      let flags = tableFlags(b, tblId);
+      if ((flags & TBL_INLINE()) != 0 && !isInlineScope) -1
+      else {
+        let existing = findTableKeyAt(b, tblId, -1, off, len, inArena);
+        if (existing >= 0) {
+          if (!isTableNode(b, existing)) -1
+          else {
+            let ef = tableFlags(b, existing);
+            if ((ef & TBL_INLINE()) != 0 && !isInlineScope) -1
+            else if ((ef & TBL_SEALED()) != 0) -1
+            else insertDottedIntoClosed(b, src, n, existing, rest, pVal, isInlineScope)
+          }
+        } else {
+          let subFlags = TBL_DOTTED() | (if (isInlineScope) TBL_INLINE() else 0);
+          let subId = beginTable(b, off, len, inArena, subFlags);
+          endTable(b, subId);
+          linkExtChild(b, tblId, subId);
+          insertDottedIntoClosed(b, src, n, subId, rest, pVal, isInlineScope)
+        }
+      }
+    },
+  }
+
+def parseInlineTableAt(b: TapeBuilder, src: ImmBytes, n: Int, p0: Int, kOff: Int, kLen: Int, kArena: Bool): (Int, Int) = {
+  let tblId = beginTable(b, kOff, kLen, kArena, TBL_EXPLICIT() | TBL_INLINE() | TBL_SEALED() | TBL_EXT_ONLY());
+  let p1 = skipHorizWsAt(src, n, p0);
+  if (p1 < n && immBytesGet(src, p1) == 125) {
+    endTable(b, tblId);
+    (tblId, p1 + 1)
+  } else {
+    let pEnd = for (p = p1) {
+      let (segs, pAfterKey) = parseDottedKeyAt(b, src, n, p);
+      if (pAfterKey < 0) -1
+      else {
+        let pEq = skipHorizWsAt(src, n, pAfterKey);
+        if (pEq >= n || immBytesGet(src, pEq) != 61) -1
+        else {
+          let pAfterVal = insertDottedIntoClosed(b, src, n, tblId, segs, pEq + 1, true);
+          if (pAfterVal < 0) -1
+          else {
+            let pWs = skipHorizWsAt(src, n, pAfterVal);
+            if (pWs >= n) -1
+            else {
+              let ch = immBytesGet(src, pWs);
+              if (ch == 44) {
+                let pNext = skipHorizWsAt(src, n, pWs + 1);
+                if (pNext >= n || immBytesGet(src, pNext) == 125) -1
+                else continue(pNext)
+              } else if (ch == 125) pWs + 1
+              else -1
+            }
+          }
+        }
+      }
+    };
+    if (pEnd < 0) (-1, -1)
+    else {
+      endTable(b, tblId);
+      (tblId, pEnd)
+    }
+  }
+}
+
+// ── Table & Array-of-Tables Navigation (Zero-Cell Immutable Transitions) ─────
+
+def splitLastSeg(segs: List KeySeg): (List KeySeg, KeySeg) = match segs {
+  Cons(x, Nil) -> (Nil, x),
+  Cons(x, tl) -> {
+    let (init, last) = splitLastSeg(tl);
+    (Cons(x, init), last)
+  },
+  Nil -> (Nil, KeySeg { off: 0, len: 0, inArena: false }),
+}
+
+def navigateParent(b: TapeBuilder, aotHandles: Map Int Int, startTbl: Int, segs: List KeySeg): Int =
+  for (cur = startTbl, rest = segs) {
+    match rest {
+      Nil -> cur,
+      Cons(KeySeg { off, len, inArena }, tl) -> {
+        let child = findTableKeyAt(b, cur, -1, off, len, inArena);
+        if (child >= 0) {
+          if (isTableNode(b, child)) {
+            if ((tableFlags(b, child) & TBL_INLINE()) != 0) -1
+            else continue(child, tl)
+          } else if (isArrayNode(b, child)) {
+            match mapGet(aotHandles, child) {
+              Some(_) -> {
+                let elem = lastArrayElem(b, child);
+                if (elem < 0) -1 else continue(elem, tl)
+              },
+              None -> -1,
+            }
+          } else -1
+        } else {
+          let subId = beginTable(b, off, len, inArena, 0);
+          endTable(b, subId);
+          linkExtChild(b, cur, subId);
+          continue(subId, tl)
+        }
+      },
+    }
+  }
+
+// Pure single-line fast-path combinator for common `key = value\n` entries in contiguous tables.
+// Strictly preserves TOML v1.0.0 validation (any escape, control/DEL byte, leading zero, comment,
+// CRLF, datetime, or complex syntax returns `-1` and falls back to the full general parser).
+def tryParseFastTomlVal(b: TapeBuilder, src: ImmBytes, n: Int, pVal0: Int, kOff: Int, kLen: Int): Int =
+  if (pVal0 >= n || kOff > 8388607 || kLen > 30) -1
+  else {
+    let vc = immBytesGet(src, pVal0);
+    if (vc == 34) {
+      if (pVal0 + 2 < n && immBytesGet(src, pVal0 + 1) == 34 && immBytesGet(src, pVal0 + 2) == 34) -1
+      else {
+        let s0 = pVal0 + 1;
+        let hit = for (i = s0) {
+          if (i < n) {
+            let c = immBytesGet(src, i);
+            if (c == 34 || c == 92 || c < 32 || c == 127) i else continue(i + 1)
+          } else n
+        };
+        if (hit + 1 < n && immBytesGet(src, hit) == 34 && immBytesGet(src, hit + 1) == 10
+          && s0 <= 8388607 && (hit - s0) <= 511) {
+          emitStrFast(b, kOff, kLen, s0, hit - s0);
+          hit + 2
+        } else -1
+      }
+    } else if (vc >= 48 && vc <= 57) {
+      if (vc == 48) {
+        if (pVal0 + 1 < n && immBytesGet(src, pVal0 + 1) == 10) {
+          emitIntFast(b, kOff, kLen, 0);
+          pVal0 + 2
+        } else -1
+      } else {
+        let (acc, qp) = for (i = pVal0 + 1, v = vc - 48) {
+          if (i < n) {
+            let c = immBytesGet(src, i);
+            if (isAsciiDigit(c)) continue(i + 1, v * 10 + (c - 48)) else (v, i)
+          } else (v, i)
+        };
+        if (qp < n && immBytesGet(src, qp) == 10 && acc >= -2147483648 && acc <= 2147483647) {
+          emitIntFast(b, kOff, kLen, acc);
+          qp + 1
+        } else if (qp < n && immBytesGet(src, qp) == 46) {
+          let (fMant, fCnt, fp) = for (i = qp + 1, m = acc, fc = 0) {
+            if (i < n) {
+              let c = immBytesGet(src, i);
+              if (isAsciiDigit(c)) continue(i + 1, m * 10 + (c - 48), fc + 1) else (m, fc, i)
+            } else (m, fc, i)
+          };
+          if (fp < n && immBytesGet(src, fp) == 10 && fCnt >= 1 && fCnt <= 3 && fMant < 1000000000000000) {
+            let f =
+              if (fCnt == 1) intToFloat(fMant) / 10.0
+              else if (fCnt == 2) intToFloat(fMant) / 100.0
+              else intToFloat(fMant) / 1000.0;
+            emitFloatFast(b, kOff, kLen, f);
+            fp + 1
+          } else -1
+        } else -1
+      }
+    } else if (vc == 116 && pVal0 + 4 < n && sliceEqStrAt(src, pVal0, 4, "true") && immBytesGet(src, pVal0 + 4) == 10) {
+      emitBoolFast(b, kOff, kLen, true);
+      pVal0 + 5
+    } else if (vc == 102 && pVal0 + 5 < n && sliceEqStrAt(src, pVal0, 5, "false") && immBytesGet(src, pVal0 + 5) == 10) {
+      emitBoolFast(b, kOff, kLen, false);
+      pVal0 + 6
+    } else if (vc == 91 && pVal0 + 2 < n && immBytesGet(src, pVal0 + 1) == 34) {
+      // Fast single-line plain string array `["a", "b"]\n`
+      let endCheck = for (ap = pVal0 + 1) {
+        if (ap < n && immBytesGet(src, ap) == 34) {
+          if (ap + 2 < n && immBytesGet(src, ap + 1) == 34 && immBytesGet(src, ap + 2) == 34) -1
+          else {
+            let ss = ap + 1;
+            let sh = for (si = ss) {
+              if (si < n) {
+                let sc = immBytesGet(src, si);
+                if (sc == 34 || sc == 92 || sc < 32 || sc == 127) si else continue(si + 1)
+              } else n
+            };
+            if (sh < n && immBytesGet(src, sh) == 34 && ss <= 8388607 && (sh - ss) <= 511) {
+              let sepP = sh + 1;
+              if (sepP < n && immBytesGet(src, sepP) == 44) {
+                let nxt = if (sepP + 1 < n && immBytesGet(src, sepP + 1) == 32) sepP + 2 else sepP + 1;
+                continue(nxt)
+              } else if (sepP + 1 < n && immBytesGet(src, sepP) == 93 && immBytesGet(src, sepP + 1) == 10) {
+                sepP + 2
+              } else -1
+            } else -1
+          }
+        } else -1
+      };
+      if (endCheck >= 0) {
+        let arrId = beginArrayFast(b, kOff, kLen);
+        let _ = for (ap = pVal0 + 1) {
+          let ss = ap + 1;
+          let sh = for (si = ss) {
+            if (immBytesGet(src, si) == 34) si else continue(si + 1)
+          };
+          emitStrFast(b, 0, 0, ss, sh - ss);
+          let sepP = sh + 1;
+          if (immBytesGet(src, sepP) == 44) {
+            let nxt = if (sepP + 1 < n && immBytesGet(src, sepP + 1) == 32) sepP + 2 else sepP + 1;
+            continue(nxt)
+          } else ()
+        };
+        endArray(b, arrId);
+        endCheck
+      } else -1
+    } else -1
+  }
+
+// ── Main Pure Zero-Cell Document Loop (Register-Resident State) ──────────────
+
+def parseTomlRaw(src: ImmBytes): (Bool, TomlDoc, Int) = {
+  let n = immBytesLen(src);
+  let badUtf8 = findInvalidUtf8(src, n);
+  let b = builderNew(src);
+  if (badUtf8 >= 0) (false, finishDoc(b), badUtf8)
+  else {
+    let rootId = beginTable(b, 0, 0, false, 0);
+    let aotHandles: Map Int Int = mapNew();
+    let (ok, errPos, finalTbl, finalContig, finalAotHandle) =
+      for (
+        p0 = 0,
+        curTbl = rootId,
+        curBloom = 0,
+        curContig = true,
+        aotHandle = -1,
+        aotKeyOff = 0,
+        aotKeyLen = 0,
+        aotKeyArena = false
+      ) {
+        let p =
+          if (p0 < n && { let c = immBytesGet(src, p0); c != 10 && c != 32 && c != 9 && c != 13 && c != 35 }) p0
+          else skipWsNlCommentsAt(src, n, p0);
+        if (p < 0) (false, p0, curTbl, curContig, aotHandle)
+        else if (p >= n) (true, -1, curTbl, curContig, aotHandle)
+        else {
+          let ch = immBytesGet(src, p);
+          if (ch == 91) {
+            if (p + 1 < n && immBytesGet(src, p + 1) == 91) {
+              // Zero-allocation O(1) fast path for repeated top-level `[[services]]\n`!
+              if (aotHandle >= 0 && !aotKeyArena
+                && p + 4 + aotKeyLen < n
+                && immBytesGet(src, p + 2 + aotKeyLen) == 93
+                && immBytesGet(src, p + 3 + aotKeyLen) == 93
+                && immBytesGet(src, p + 4 + aotKeyLen) == 10
+                && keysEqAt(b, aotKeyOff, aotKeyLen, false, p + 2, aotKeyLen, false)) {
+                if (curContig) endTable(b, curTbl);
+                let elemId = beginTable(b, 0, 0, false, TBL_EXPLICIT() | TBL_SEALED());
+                pushIndexedElem(b, aotHandle, elemId);
+                continue(p + 5 + aotKeyLen, elemId, 0, true, aotHandle, aotKeyOff, aotKeyLen, false)
+              } else {
+                // General [[array.of.tables]]
+                let (segs, pAfterKey) = parseDottedKeyAt(b, src, n, p + 2);
+                let pClose = if (pAfterKey >= 0) skipHorizWsAt(src, n, pAfterKey) else -1;
+                if (pClose < 0 || pClose + 1 >= n
+                  || immBytesGet(src, pClose) != 93
+                  || immBytesGet(src, pClose + 1) != 93) {
+                  (false, p, curTbl, curContig, aotHandle)
+                } else {
+                  let pNext = expectLineEndAt(src, n, pClose + 2);
+                  if (pNext < 0) (false, pClose + 2, curTbl, curContig, aotHandle)
+                  else match segs {
+                    Cons(KeySeg { off, len, inArena }, Nil) if (aotHandle >= 0 && keysEqAt(b, aotKeyOff, aotKeyLen, aotKeyArena, off, len, inArena)) -> {
+                      if (curContig) endTable(b, curTbl);
+                      let elemId = beginTable(b, 0, 0, false, TBL_EXPLICIT() | TBL_SEALED());
+                      pushIndexedElem(b, aotHandle, elemId);
+                      continue(pNext, elemId, 0, true, aotHandle, aotKeyOff, aotKeyLen, aotKeyArena)
+                    },
+                    _ -> {
+                      if (curContig) endTable(b, curTbl);
+                      if (aotHandle >= 0) endIndexedArray(b, aotHandle);
+                      let (parents, KeySeg { off: lkOff, len: lkLen, inArena: lkArena }) = splitLastSeg(segs);
+                      let parentTbl = navigateParent(b, aotHandles, rootId, parents);
+                      if (parentTbl < 0) (false, p, curTbl, false, -1)
+                      else {
+                        let existing = findTableKeyAt(b, parentTbl, -1, lkOff, lkLen, lkArena);
+                        let (nextAotH, isFreshTop) =
+                          if (existing >= 0) {
+                            match mapGet(aotHandles, existing) {
+                              Some(h) -> (h, false),
+                              None -> (-1, false),
+                            }
+                          } else {
+                            let (aidNode, aidH) = beginIndexedArray(b, lkOff, lkLen, lkArena);
+                            linkExtChild(b, parentTbl, aidNode);
+                            mapInsert(aotHandles, aidNode, aidH);
+                            let isTop = match parents { Nil -> true, Cons(_, _) -> false };
+                            (aidH, isTop)
+                          };
+                        if (nextAotH < 0) (false, p, curTbl, false, -1)
+                        else {
+                          let elemId = beginTable(b, 0, 0, false, TBL_EXPLICIT() | TBL_SEALED());
+                          pushIndexedElem(b, nextAotH, elemId);
+                          if (isFreshTop) {
+                            continue(pNext, elemId, 0, true, nextAotH, lkOff, lkLen, lkArena)
+                          } else {
+                            continue(pNext, elemId, 0, true, -1, 0, 0, false)
+                          }
+                        }
+                      }
+                    },
+                  }
+                }
+              }
+            } else {
+              // [table]
+              if (curContig) endTable(b, curTbl);
+              if (aotHandle >= 0) endIndexedArray(b, aotHandle);
+              let (segs, pAfterKey) = parseDottedKeyAt(b, src, n, p + 1);
+              let pClose = if (pAfterKey >= 0) skipHorizWsAt(src, n, pAfterKey) else -1;
+              if (pClose < 0 || pClose >= n || immBytesGet(src, pClose) != 93) {
+                (false, p, curTbl, false, -1)
+              } else {
+                let pNext = expectLineEndAt(src, n, pClose + 1);
+                if (pNext < 0) (false, pClose + 1, curTbl, false, -1)
+                else {
+                  let (parents, KeySeg { off: lkOff, len: lkLen, inArena: lkArena }) = splitLastSeg(segs);
+                  let parentTbl = navigateParent(b, aotHandles, rootId, parents);
+                  if (parentTbl < 0) (false, p, curTbl, false, -1)
+                  else {
+                    let existing = findTableKeyAt(b, parentTbl, -1, lkOff, lkLen, lkArena);
+                    if (existing >= 0) {
+                      if (!isTableNode(b, existing)) (false, p, curTbl, false, -1)
+                      else {
+                        let ef = tableFlags(b, existing);
+                        if ((ef & (TBL_EXPLICIT() | TBL_INLINE() | TBL_DOTTED())) != 0) {
+                          (false, p, curTbl, false, -1)
+                        } else {
+                          setTableFlag(b, existing, TBL_EXPLICIT() | TBL_SEALED());
+                          continue(pNext, existing, 0, false, -1, 0, 0, false)
+                        }
+                      }
+                    } else {
+                      let tblId = beginTable(b, lkOff, lkLen, lkArena, TBL_EXPLICIT() | TBL_SEALED());
+                      linkExtChild(b, parentTbl, tblId);
+                      continue(pNext, tblId, 0, true, -1, 0, 0, false)
+                    }
+                  }
+                }
+              }
+            }
+          } else if (isBareKeyByte(ch)) {
+            // Ultra-fast single bare-key `key = value` path (zero List allocation!)
+            let kEnd = scanBareKeyEnd(src, n, p + 1);
+            let pAfterKey = skipHorizWsAt(src, n, kEnd);
+            if (pAfterKey < n && immBytesGet(src, pAfterKey) == 61) {
+              let kLen = kEnd - p;
+              let h = keyHashAt(b, p, kLen, false);
+              let limit = if (curContig) builderNodeCount(b) else -1;
+              let dup =
+                if (bloomMayContain(curBloom, h) || !curContig) {
+                  findTableKeyAt(b, curTbl, limit, p, kLen, false) >= 0
+                } else false;
+              if (dup) (false, p, curTbl, curContig, aotHandle)
+              else {
+                let pValFast =
+                  if (curContig) {
+                    let pv0 = if (pAfterKey + 1 < n && immBytesGet(src, pAfterKey + 1) == 32) pAfterKey + 2 else pAfterKey + 1;
+                    tryParseFastTomlVal(b, src, n, pv0, p, kLen)
+                  } else -1;
+                if (pValFast >= 0) {
+                  continue(pValFast, curTbl, curBloom | bloomBit(h), true, aotHandle, aotKeyOff, aotKeyLen, aotKeyArena)
+                } else {
+                  let (childId, pVal) = parseValueAt(b, src, n, pAfterKey + 1, p, kLen, false);
+                  if (pVal < 0) (false, pAfterKey + 1, curTbl, curContig, aotHandle)
+                  else {
+                    if (!curContig) linkExtChild(b, curTbl, childId);
+                    let pNext = expectLineEndAt(src, n, pVal);
+                    if (pNext < 0) (false, pVal, curTbl, curContig, aotHandle)
+                    else continue(pNext, curTbl, curBloom | bloomBit(h), curContig, aotHandle, aotKeyOff, aotKeyLen, aotKeyArena)
+                  }
+                }
+              }
+            } else {
+              // Dotted bare key (`a.b = val`) — close curTbl before extLinks insert!
+              let (segs, pK) = parseDottedKeyAt(b, src, n, p);
+              let pEq = if (pK >= 0) skipHorizWsAt(src, n, pK) else -1;
+              if (pEq < 0 || pEq >= n || immBytesGet(src, pEq) != 61) {
+                (false, p, curTbl, curContig, aotHandle)
+              } else {
+                if (curContig) endTable(b, curTbl);
+                let pVal = insertDottedIntoClosed(b, src, n, curTbl, segs, pEq + 1, false);
+                if (pVal < 0) (false, pEq + 1, curTbl, false, aotHandle)
+                else {
+                  let pNext = expectLineEndAt(src, n, pVal);
+                  if (pNext < 0) (false, pVal, curTbl, false, aotHandle)
+                  else continue(pNext, curTbl, curBloom, false, aotHandle, aotKeyOff, aotKeyLen, aotKeyArena)
+                }
+              }
+            }
+          } else {
+            // Quoted key or dotted quoted key
+            let (segs, pK) = parseDottedKeyAt(b, src, n, p);
+            let pEq = if (pK >= 0) skipHorizWsAt(src, n, pK) else -1;
+            if (pEq < 0 || pEq >= n || immBytesGet(src, pEq) != 61) {
+              (false, p, curTbl, curContig, aotHandle)
+            } else {
+              if (curContig) endTable(b, curTbl);
+              let pVal = insertDottedIntoClosed(b, src, n, curTbl, segs, pEq + 1, false);
+              if (pVal < 0) (false, pEq + 1, curTbl, false, aotHandle)
+              else {
+                let pNext = expectLineEndAt(src, n, pVal);
+                if (pNext < 0) (false, pVal, curTbl, false, aotHandle)
+                else continue(pNext, curTbl, curBloom, false, aotHandle, aotKeyOff, aotKeyLen, aotKeyArena)
+              }
+            }
+          }
+        }
+      };
+    if (finalContig) endTable(b, finalTbl);
+    if (finalAotHandle >= 0) endIndexedArray(b, finalAotHandle);
+    (ok, finishDoc(b), errPos)
+  }
+}
+
+/// Parse zero-copy `ImmBytes` as strict TOML v1.0.0 into a compact 8-byte `TomlDoc`.
+pub def parseDoc(src: ImmBytes): TomlDoc / Fail String = {
+  let (ok, doc, errPos) = parseTomlRaw(src);
+  if (ok) doc else Fail.fail(f"invalid TOML v1.0.0 at byte {errPos}")
+}
+
+/// Parse a `String` as strict TOML v1.0.0 into a `Result TomlDoc String`.
+pub def parseDocStr(raw: String): Result TomlDoc String =
+  runFail(() -> parseDoc(immBytesFromString(raw)))
