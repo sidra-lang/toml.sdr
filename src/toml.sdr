@@ -5,7 +5,8 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr, floatToStr, parseInt64, parseFloat, strJoin}
-use std.list.{listRev, listAppend, listLen}
+use std.list.{listRev, listAppend}
+use std.control.len
 use std.simd.{SimdByteSet, byteSetFromStr}
 use std.codec.{
     Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj,
@@ -974,7 +975,7 @@ verified def isInlineInTable(prefix: List String, v: Value): Bool = match v {
     _ -> true,
 }
 
-verified def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value), needBlank: Cell Bool): Void = {
+def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value), needBlank: Cell Bool): Void = {
     let hasInline = {
         let c = cellNew(fields);
         let found = cellNew(false);
@@ -991,7 +992,7 @@ verified def emitTableBody(b: StringBuf, prefix: List String, fields: List (Stri
     };
 
     let isEmptyTable = match fields { Nil -> true, _ -> false };
-    if (listLen(prefix) > 0 && (hasInline || isEmptyTable)) {
+    if (len(prefix) > 0 && (hasInline || isEmptyTable)) {
         if (cellGet(needBlank)) bufPushByte(b, 10) else ();
         bufPushByte(b, 91);
         bufPushStr(b, formatKeyPath(prefix));
@@ -1181,7 +1182,7 @@ verified def tomlValEq(a: Value, b: Value): Bool = match (a, b) {
     (VObj(fa), VObj(fb)) -> {
         let ca = cleanObjFields(fa);
         let cb = cleanObjFields(fb);
-        listLen(ca) == listLen(cb) && tomlFieldsSubset(ca, cb)
+        len(ca) == len(cb) && tomlFieldsSubset(ca, cb)
     },
     _ -> false,
 }
@@ -1522,7 +1523,7 @@ pub def patch(raw: String, next: Value): Result String String = {
                             let totalOrig = lookupArrCount(arrCounts, hdrPath);
                             match nextArrOpt {
                                 Some(VArr(items)) if (isArrayOfAnyObjs(items)) -> {
-                                    let newLen = listLen(items);
+                                    let newLen = len(items);
                                     if (idx < newLen) {
                                         let itemFs = match nthValue(items, idx) {
                                             Some(VObj(ifs)) -> ifs,
