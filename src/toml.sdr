@@ -21,6 +21,16 @@ use parsec.{
     skipSpaces, skipHorizontalSpaces, skipUntilByte,
     takeWhile1ByteSet, takeUntilByteSet
 }
+pub use toml.doc.{parseDoc, parseDocStr}
+pub use toml.doc_tape.{
+    TomlDoc, NodeKind, KNull, KBool, KInt, KFloat, KStr, KDatetime, KArray, KTable,
+    DtKind, DtOffset, DtLocalDateTime, DtLocalDate, DtLocalTime,
+    QueryOut, ChildVisit, runQueryOut,
+    nodeKindOf, nodeDtKind, nodeKeyStr, nodeIntVal, nodeBoolVal, nodeFloatVal, nodeFloatBits, nodeStrVal,
+    forEachTableChild, forEachArrayChild,
+    resolvePath, emitNodeStr, emitPathStr,
+    getPathStr, getPathInt, getPathFloat, getPathBool, getPathLen
+}
 
 verified def isHorizWs(b: Int): Bool = b == 32 || b == 9
 

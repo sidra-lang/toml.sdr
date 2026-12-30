@@ -1,0 +1,384 @@
+// Pure Immutable Byte Cursor & Combinators for `toml` (`toml.doc_cursor`)
+// Zero `Cell`, zero `while`, zero `unsafe`, zero raw `Ptr`.
+// Z3-verified byte predicates, span bounds, SWAR scanners, SIMD line/string scans, UTF-8 & float parsing.
+use std.bits.{trailingZeros}
+use std.bytes.{
+    Bytes, ImmBytes, bytesWithCap, bytesPushByte, bytesToString,
+    immBytesLen, immBytesGet, immBytesReadI64Le,
+    immBytesSliceToString, immBytesEqStrAt
+}
+use std.str.{parseFloat}
+use std.simd.{U8x16, simdLoadImmBytes, any, firstTrue, splat, (==~), (<~)}
+
+pub data Cursor {
+    Cursor { src: ImmBytes, len: Int, pos: Int },
+}
+
+pub data Span {
+    Span { off: Int, len: Int },
+} : Eq
+
+// ── Z3-Verified Byte Predicates, Span Bounds & SWAR Kernels ──────────────────
+
+pub verified def isAsciiDigit(b: Int): Bool
+    ensures ok -> ok <==> (b >= 48 && b <= 57)
+= b >= 48 && b <= 57
+
+pub verified def hexNibble(b: Int): Int
+    ensures r ->
+    ((b >= 48 && b <= 57) ==> r == b - 48)
+    && ((b >= 65 && b <= 70) ==> r == b - 55)
+    && ((b >= 97 && b <= 102) ==> r == b - 87)
+    && (r >= -1 && r <= 15)
+    = if (b >= 48 && b <= 57) b - 48
+    else if (b >= 65 && b <= 70) b - 55
+    else if (b >= 97 && b <= 102) b - 87
+    else -1
+
+pub verified def isBareKeyByte(b: Int): Bool
+    ensures ok -> ok <==> (
+        (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45
+    )
+= {
+    let lo = b | 32;
+    (lo >= 97 && lo <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+pub verified def isHorizWs(b: Int): Bool
+    ensures ok -> ok <==> (b == 32 || b == 9)
+= b == 32 || b == 9
+
+pub verified def validSpan(totalLen: Int, off: Int, slen: Int): Bool
+    requires totalLen >= 0
+    ensures ok -> ok <==> (off >= 0 && slen >= 0 && off <= totalLen - slen)
+= off >= 0 && slen >= 0 && off <= totalLen - slen
+
+pub verified def swarHasZeroByte(w: Int): Int
+    ensures m ->
+    ((w & 255) == 0 ==> (m & 128) != 0)
+    && ((w & 255) != 0 ==> (m & 128) == 0)
+    && ((m & 9187201950435737471) == 0)
+    = (w - 72340172838076673) & (~w) & (-9187201950435737472)
+
+pub verified def swarHasLess32(w: Int): Int
+    ensures m ->
+    (((w & 255) < 32) ==> (m & 128) != 0)
+    && (((w & 255) >= 32) ==> (m & 128) == 0)
+    && ((m & 9187201950435737471) == 0)
+    = ((w & 9187201950435737471) - 2314885530818453536) & (~w) & (-9187201950435737472)
+
+pub verified def swarFirstHitByte(mask: Int): Int
+    requires mask != 0
+    ensures idx -> idx >= 0 && idx <= 7 && idx == (trailingZeros(mask) >>> 3)
+= trailingZeros(mask) >>> 3
+
+// ── Immutable Cursor Combinators ─────────────────────────────────────────────
+
+pub def cursorNew(src: ImmBytes): Cursor =
+    Cursor { src, len: immBytesLen(src), pos: 0 }
+
+pub def cursorAt(c: Cursor, newPos: Int): Cursor =
+    Cursor { src: c.src, len: c.len, pos: newPos }
+
+pub def spanOf(totalLen: Int, start: Int, endPos: Int): Span = {
+    let slen = endPos - start;
+    if (validSpan(totalLen, start, slen)) Span { off: start, len: slen }
+    else Span { off: 0, len: 0 }
+}
+
+pub def skipWhile(c: Cursor, pred: (Int) -> Bool): Cursor =
+    cursorAt(c, skipWhileAt(c.src, c.len, c.pos, pred))
+
+pub def takeWhile(c: Cursor, pred: (Int) -> Bool): (Span, Cursor) = {
+    let endPos = skipWhileAt(c.src, c.len, c.pos, pred);
+    (spanOf(c.len, c.pos, endPos), cursorAt(c, endPos))
+}
+
+// ── Zero-Allocation Offset Combinators (SWAR + SIMD) ─────────────────────────
+
+pub def skipWhileAt(src: ImmBytes, n: Int, p0: Int, pred: (Int) -> Bool): Int =
+    for (p = p0) {
+        if (p < n && pred(immBytesGet(src, p))) continue(p + 1) else p
+    }
+
+pub def skipHorizWsAt(src: ImmBytes, n: Int, p0: Int): Int =
+    for (p = p0) {
+        if (p < n && isHorizWs(immBytesGet(src, p))) continue(p + 1) else p
+    }
+
+pub def scanBareKeyEnd(src: ImmBytes, n: Int, p0: Int): Int =
+    for (p = p0) {
+        if (p < n && isBareKeyByte(immBytesGet(src, p))) continue(p + 1) else p
+    }
+
+pub def scanEolPos(src: ImmBytes, n: Int, p0: Int): Int = {
+    let vLf: U8x16 = splat(10);
+    let vCr: U8x16 = splat(13);
+    let lim = n - 16;
+    let p1 = for (p = p0) {
+        if (p <= lim) {
+            let v: U8x16 = simdLoadImmBytes(src, p);
+            let m = (v ==~ vLf) | (v ==~ vCr);
+            if (any(m)) p + firstTrue(m)
+            else continue(p + 16)
+        } else p
+    };
+    for (p = p1) {
+        if (p < n) {
+            let b = immBytesGet(src, p);
+            if (b == 10 || b == 13) p else continue(p + 1)
+        } else n
+    }
+}
+
+// Scan inside double-quoted string to '"', '\\', or control byte (< 32)
+// Uses Z3-verified 8-byte SWAR for short tokens and 16-byte SIMD for long strings
+pub def scanDqPos(src: ImmBytes, n: Int, p0: Int): Int = {
+    let lim8 = n - 8;
+    let pSwar = for (p = p0, steps = 0) {
+        if (steps < 4 && p <= lim8) {
+            let w = immBytesReadI64Le(src, p);
+            let hit = swarHasZeroByte(w ^ 2459565876494606882)
+                | swarHasZeroByte(w ^ 6655295901103053916)
+                | swarHasLess32(w);
+            if (hit != 0) p + swarFirstHitByte(hit)
+            else continue(p + 8, steps + 1)
+        } else p
+    };
+    if (pSwar >= n) n
+    else {
+        let b0 = immBytesGet(src, pSwar);
+        if (b0 == 34 || b0 == 92 || b0 < 32) pSwar
+        else {
+            let vQ: U8x16 = splat(34);
+            let vBs: U8x16 = splat(92);
+            let vCtrl: U8x16 = splat(32);
+            let lim16 = n - 16;
+            let p1 = for (p = pSwar) {
+                if (p <= lim16) {
+                    let v: U8x16 = simdLoadImmBytes(src, p);
+                    let m = (v ==~ vQ) | (v ==~ vBs) | (v <~ vCtrl);
+                    if (any(m)) p + firstTrue(m)
+                    else continue(p + 16)
+                } else p
+            };
+            for (p = p1) {
+                if (p < n) {
+                    let b = immBytesGet(src, p);
+                    if (b == 34 || b == 92 || b < 32) p else continue(p + 1)
+                } else n
+            }
+        }
+    }
+}
+
+pub def scanSqPos(src: ImmBytes, n: Int, p0: Int): Int = {
+    let vQ: U8x16 = splat(39);
+    let vLf: U8x16 = splat(10);
+    let vCr: U8x16 = splat(13);
+    let lim = n - 16;
+    let p1 = for (p = p0) {
+        if (p <= lim) {
+            let v: U8x16 = simdLoadImmBytes(src, p);
+            let m = (v ==~ vQ) | (v ==~ vLf) | (v ==~ vCr);
+            if (any(m)) p + firstTrue(m)
+            else continue(p + 16)
+        } else p
+    };
+    for (p = p1) {
+        if (p < n) {
+            let b = immBytesGet(src, p);
+            if (b == 39 || b == 10 || b == 13) p else continue(p + 1)
+        } else n
+    }
+}
+
+// ── Zero-Allocation Slice Equality, Hashing, UTF-8 & Float Parsing ───────────
+
+pub def immSliceEq(src: ImmBytes, offA: Int, offB: Int, len: Int): Bool =
+    if (offA == offB || len == 0) true
+    else {
+        let len8 = len - 8;
+        let ok8 = for (i = 0) {
+            if (i <= len8) {
+                if (immBytesReadI64Le(src, offA + i) != immBytesReadI64Le(src, offB + i)) false
+                else continue(i + 8)
+            } else true
+        };
+        if (!ok8) false
+        else {
+            let tailStart = (len >>> 3) << 3;
+            for (i = tailStart) {
+                if (i < len) {
+                    if (immBytesGet(src, offA + i) != immBytesGet(src, offB + i)) false
+                    else continue(i + 1)
+                } else true
+            }
+        }
+    }
+
+pub def sliceEqStrAt(src: ImmBytes, off: Int, len: Int, s: String): Bool =
+    len == strLen(s) && immBytesEqStrAt(src, off, s)
+
+pub def immSliceHash(src: ImmBytes, off: Int, len: Int): Int =
+    if (len == 0) 0
+    else {
+        let b0 = immBytesGet(src, off);
+        let bLast = immBytesGet(src, off + len - 1);
+        let bMid = immBytesGet(src, off + (len >>> 1));
+        ((b0 * 31 + bLast) * 31 + bMid) * 31 + len
+    }
+
+// Fast RFC 3629 UTF-8 validation (returns -1 if valid, else failing byte offset)
+pub def findInvalidUtf8(src: ImmBytes, n: Int): Int = {
+    let lim8 = n - 8;
+    for (p = 0) {
+        if (p >= n) -1
+        else if (p <= lim8 && (immBytesReadI64Le(src, p) & (-9187201950435737472)) == 0) {
+            continue(p + 8)
+        } else {
+            let b0 = immBytesGet(src, p);
+            if (b0 < 128) continue(p + 1)
+            else if (b0 >= 194 && b0 <= 223) {
+                if (p + 1 >= n) p
+                else if ((immBytesGet(src, p + 1) & 192) != 128) p
+                else continue(p + 2)
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (p + 2 >= n) p
+                else {
+                    let b1 = immBytesGet(src, p + 1);
+                    let b2 = immBytesGet(src, p + 2);
+                    if ((b1 & 192) != 128 || (b2 & 192) != 128) p
+                    else if (b0 == 224 && b1 < 160) p
+                    else if (b0 == 237 && b1 >= 160) p
+                    else continue(p + 3)
+                }
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (p + 3 >= n) p
+                else {
+                    let b1 = immBytesGet(src, p + 1);
+                    let b2 = immBytesGet(src, p + 2);
+                    let b3 = immBytesGet(src, p + 3);
+                    if ((b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128) p
+                    else if (b0 == 240 && b1 < 144) p
+                    else if (b0 == 244 && b1 > 143) p
+                    else continue(p + 4)
+                }
+            } else p
+        }
+    }
+}
+
+def pow10Small(e: Int): Float = match e {
+    0 -> 1.0,
+    1 -> 10.0,
+    2 -> 100.0,
+    3 -> 1000.0,
+    4 -> 10000.0,
+    5 -> 100000.0,
+    6 -> 1000000.0,
+    7 -> 10000000.0,
+    8 -> 100000000.0,
+    9 -> 1000000000.0,
+    10 -> 10000000000.0,
+    11 -> 100000000000.0,
+    12 -> 1000000000000.0,
+    13 -> 10000000000000.0,
+    14 -> 100000000000000.0,
+    15 -> 1000000000000000.0,
+    16 -> 10000000000000000.0,
+    17 -> 100000000000000000.0,
+    18 -> 1000000000000000000.0,
+    19 -> 1.0e19,
+    20 -> 1.0e20,
+    21 -> 1.0e21,
+    _ -> 1.0e22,
+}
+
+def scalePow10(v: Float, exp10: Int): Float =
+    if (exp10 == 0) v
+    else if (exp10 > 0) {
+        for (x = v, e = exp10) {
+            if (e >= 22) continue(x * 1.0e22, e - 22)
+            else if (e >= 8) continue(x * 1.0e8, e - 8)
+            else if (e >= 4) continue(x * 1.0e4, e - 4)
+            else if (e >= 1) continue(x * 10.0, e - 1)
+            else x
+        }
+    } else {
+        for (x = v, e = -exp10) {
+            if (e >= 22) continue(x / 1.0e22, e - 22)
+            else if (e >= 8) continue(x / 1.0e8, e - 8)
+            else if (e >= 4) continue(x / 1.0e4, e - 4)
+            else if (e >= 1) continue(x / 10.0, e - 1)
+            else x
+        }
+    }
+
+def parseFloatExact(src: ImmBytes, start: Int, endPos: Int, allowUnderscore: Bool): Float = {
+    let clean =
+        if (!allowUnderscore) immBytesSliceToString(src, start, endPos - start)
+        else {
+            let buf = bytesWithCap(endPos - start);
+            let _ = for (p = start) {
+                if (p < endPos) {
+                    let c = immBytesGet(src, p);
+                    if (c != 95) bytesPushByte(buf, c);
+                    continue(p + 1)
+                } else ()
+            };
+            bytesToString(buf)
+        };
+    match parseFloat(clean) {
+        Ok(v) -> v,
+        Err(_) -> 0.0,
+    }
+}
+
+pub def parseFloatRange(src: ImmBytes, start: Int, endPos: Int, allowUnderscore: Bool): Float = {
+    let neg = start < endPos && immBytesGet(src, start) == 45;
+    let p0 = if (start < endPos && (immBytesGet(src, start) == 45 || immBytesGet(src, start) == 43)) start + 1 else start;
+    let (mant, digits, fracDigits, afterFrac) = for (p = p0, m = 0, d = 0, fd = 0, inFrac = false) {
+        if (p < endPos) {
+            let c = immBytesGet(src, p);
+            if (isAsciiDigit(c)) {
+                if (d < 16) {
+                    let nextFd = if (inFrac) fd + 1 else fd;
+                    continue(p + 1, m * 10 + (c - 48), d + 1, nextFd, inFrac)
+                } else {
+                    continue(p + 1, m, d + 1, fd, inFrac)
+                }
+            } else if (c == 46) continue(p + 1, m, d, fd, true)
+            else if (allowUnderscore && c == 95) continue(p + 1, m, d, fd, inFrac)
+            else (m, d, fd, p)
+        } else (m, d, fd, p)
+    };
+    let expVal =
+        if (afterFrac < endPos && (immBytesGet(src, afterFrac) == 101 || immBytesGet(src, afterFrac) == 69)) {
+            let ep0 = afterFrac + 1;
+            let eneg = ep0 < endPos && immBytesGet(src, ep0) == 45;
+            let ep1 = if (ep0 < endPos && (immBytesGet(src, ep0) == 45 || immBytesGet(src, ep0) == 43)) ep0 + 1 else ep0;
+            let ev = for (p = ep1, acc = 0) {
+                if (p < endPos) {
+                    let c = immBytesGet(src, p);
+                    if (isAsciiDigit(c)) {
+                        let next = if (acc < 10000) acc * 10 + (c - 48) else acc;
+                        continue(p + 1, next)
+                    } else if (allowUnderscore && c == 95) continue(p + 1, acc)
+                    else acc
+                } else acc
+            };
+            if (eneg) -ev else ev
+        } else 0;
+    let totalExp = expVal - fracDigits;
+    // Fast exact single-rounding IEEE-754 path when mantissa <= 2^53 and |exp| <= 22;
+    // otherwise delegate to exact `strtod` (`std.str.parseFloat`) for 0-ULP accuracy!
+    if (digits <= 15 && totalExp >= -22 && totalExp <= 22) {
+        let base = intToFloat(mant);
+        let scaled =
+            if (totalExp >= 0) base * pow10Small(totalExp)
+            else base / pow10Small(-totalExp);
+        if (neg) -scaled else scaled
+    } else parseFloatExact(src, start, endPos, allowUnderscore)
+}

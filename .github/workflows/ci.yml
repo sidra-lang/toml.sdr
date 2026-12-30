@@ -83,6 +83,11 @@ jobs:
           sidra doc toml >/dev/null
           sidra test
           sidra test --release
+          echo "==> Running official BurntSushi toml-test v2.2.0 (-toml=1.0)..."
+          curl -fsSL --retry 3 https://github.com/toml-lang/toml-test/releases/download/v2.2.0/toml-test-v2.2.0-linux-amd64.gz | gunzip > /tmp/toml-test
+          chmod +x /tmp/toml-test
+          sidra build tools/toml_test_decoder.sdr -O2 -o /tmp/toml_test_decoder
+          /tmp/toml-test test -toml=1.0 -decoder /tmp/toml_test_decoder
           TMP_SMOKE="$(mktemp -d)"
           mkdir -p "$TMP_SMOKE/src"
           cat > "$TMP_SMOKE/sidra.toml" << EOF
