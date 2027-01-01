@@ -83,14 +83,12 @@ def skipTomlComment(s: ByteCursor): Void =
   } else ()
 
 def skipTomlWsAndComments(s: ByteCursor): Void = {
-  let going = cellNew(true);
-  while (cellGet(going)) {
+  for () {
     let _ = skipSpaces(s);
     if (bytePeek(s) == 35) {
-      skipTomlComment(s)
-    } else {
-      cellSet(going, false)
-    }
+      skipTomlComment(s);
+      continue()
+    } else ()
   }
 }
 
@@ -113,19 +111,13 @@ def expectLineEndOrEof(s: ByteCursor): Result Void ParseFail = {
 
 def readHexN(s: ByteCursor, count: Int): Result Int ParseFail = {
   let start = bytePos(s);
-  let acc = cellNew(0);
-  let i = cellNew(0);
-  let ok = cellNew(true);
-  while (cellGet(i) < count && cellGet(ok)) {
-    let hv = hexVal(byteBump(s));
-    if (hv < 0) cellSet(ok, false)
-    else {
-      cellSet(acc, (cellGet(acc) << 4) | hv);
-      cellSet(i, cellGet(i) + 1)
-    }
-  };
-  if (cellGet(ok)) Ok(cellGet(acc))
-  else byteFailAt(s, start, "Unicode hex escape")
+  for (i = 0, acc = 0) {
+    if (i < count) {
+      let hv = hexVal(byteBump(s));
+      if (hv < 0) byteFailAt(s, start, "Unicode hex escape")
+      else continue(i + 1, (acc << 4) | hv)
+    } else Ok(acc)
+  }
 }
 
 def decodeEscape(s: ByteCursor, out: StringBuf, allowMultilineTrim: Bool): Result Void ParseFail = {
@@ -194,33 +186,28 @@ def parseBasicString(s: ByteCursor): Result String ParseFail = {
       ()
     } else ();
     let out = bufNew();
-    let done = cellNew(false);
-    let errCell: Cell (Option ParseFail) = cellNew(None);
-    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+    for () {
       let c = bytePeek(s);
       if (c < 0) {
-        let _ = byteFail(s, "closing '\"\"\"'");
-        cellSet(errCell, Some(ParseFail(bytePos(s))))
+        byteFail(s, "closing '\"\"\"'")
       } else if (c == 34 && peekAt(s, 1) == 34 && peekAt(s, 2) == 34) {
         let _ = eatTag(s, "\"\"\"");
-        while (bytePeek(s) == 34 && !(peekAt(s, 1) == 34 && peekAt(s, 2) == 34)) {
-          let _ = byteBump(s);
-          bufPushByte(out, 34)
+        for () {
+          if (bytePeek(s) == 34 && !(peekAt(s, 1) == 34 && peekAt(s, 2) == 34)) {
+            let _ = byteBump(s);
+            bufPushByte(out, 34);
+            continue()
+          } else ()
         };
-        cellSet(done, true)
+        Ok(bufToString(out))
       } else if (c == 92) {
         let _ = byteBump(s);
-        match decodeEscape(s, out, true) {
-          Ok(_) -> (),
-          Err(e) -> cellSet(errCell, Some(e)),
-        }
+        decodeEscape(s, out, true)?;
+        continue()
       } else {
-        bufPushByte(out, byteBump(s))
+        bufPushByte(out, byteBump(s));
+        continue()
       }
-    };
-    match cellGet(errCell) {
-      Some(e) -> Err(e),
-      None -> Ok(bufToString(out)),
     }
   } else {
     eatByte(s, 34, "'\"'")?;
@@ -233,29 +220,21 @@ def parseBasicString(s: ByteCursor): Result String ParseFail = {
     } else {
       let out = bufNew();
       if (strLen(chunk) > 0) bufPushStr(out, chunk) else ();
-      let done = cellNew(false);
-      let errCell: Cell (Option ParseFail) = cellNew(None);
-      while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+      for () {
         let c = bytePeek(s);
         if (c < 0 || c == 10 || c == 13) {
-          let _ = byteFail(s, "closing '\"'");
-          cellSet(errCell, Some(ParseFail(bytePos(s))))
+          byteFail(s, "closing '\"'")
         } else if (c == 34) {
           let _ = byteBump(s);
-          cellSet(done, true)
+          Ok(bufToString(out))
         } else if (c == 92) {
           let _ = byteBump(s);
-          match decodeEscape(s, out, false) {
-            Ok(_) -> (),
-            Err(e) -> cellSet(errCell, Some(e)),
-          }
+          decodeEscape(s, out, false)?;
+          continue()
         } else {
-          bufPushByte(out, byteBump(s))
+          bufPushByte(out, byteBump(s));
+          continue()
         }
-      };
-      match cellGet(errCell) {
-        Some(e) -> Err(e),
-        None -> Ok(bufToString(out)),
       }
     }
   }
@@ -273,27 +252,24 @@ def parseLiteralString(s: ByteCursor): Result String ParseFail = {
       ()
     } else ();
     let out = bufNew();
-    let done = cellNew(false);
-    let errCell: Cell (Option ParseFail) = cellNew(None);
-    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+    for () {
       let c = bytePeek(s);
       if (c < 0) {
-        let _ = byteFail(s, "closing '''");
-        cellSet(errCell, Some(ParseFail(bytePos(s))))
+        byteFail(s, "closing '''")
       } else if (c == 39 && peekAt(s, 1) == 39 && peekAt(s, 2) == 39) {
         let _ = eatTag(s, "'''");
-        while (bytePeek(s) == 39 && !(peekAt(s, 1) == 39 && peekAt(s, 2) == 39)) {
-          let _ = byteBump(s);
-          bufPushByte(out, 39)
+        for () {
+          if (bytePeek(s) == 39 && !(peekAt(s, 1) == 39 && peekAt(s, 2) == 39)) {
+            let _ = byteBump(s);
+            bufPushByte(out, 39);
+            continue()
+          } else ()
         };
-        cellSet(done, true)
+        Ok(bufToString(out))
       } else {
-        bufPushByte(out, byteBump(s))
+        bufPushByte(out, byteBump(s));
+        continue()
       }
-    };
-    match cellGet(errCell) {
-      Some(e) -> Err(e),
-      None -> Ok(bufToString(out)),
     }
   } else {
     eatByte(s, 39, "'''")?;
@@ -327,35 +303,27 @@ def parseKeySegment(s: ByteCursor): Result String ParseFail = {
 
 def parseDottedKey(s: ByteCursor): Result (List String) ParseFail = {
   let first = parseKeySegment(s)?;
-  let segsRev = cellNew([first]);
-  let errCell: Cell (Option ParseFail) = cellNew(None);
-  while ({
+  for (segsRev = [first]) {
     skipTomlInlineWs(s);
-    bytePeek(s) == 46 && match cellGet(errCell) { None -> true, Some(_) -> false }
-  }) {
-    let _ = byteBump(s);
-    match parseKeySegment(s) {
-      Ok(seg) -> cellSet(segsRev, Cons(seg, cellGet(segsRev))),
-      Err(e) -> cellSet(errCell, Some(e)),
-    }
-  };
-  match cellGet(errCell) {
-    Some(e) -> Err(e),
-    None -> Ok(listRev(cellGet(segsRev))),
+    if (bytePeek(s) == 46) {
+      let _ = byteBump(s);
+      let seg = parseKeySegment(s)?;
+      continue(Cons(seg, segsRev))
+    } else Ok(listRev(segsRev))
   }
 }
 
 verified def stripUnderscores(raw: String): String = {
   let n = strLen(raw);
   let b = bufNew();
-  let i = cellNew(0);
-  while (cellGet(i) < n)
-    invariant 0 <= cellGet(i) && cellGet(i) <= n
+  for (i = 0)
+    invariant 0 <= i && i <= n
   {
-    let idx = cellGet(i);
-    let c = strByteAt(raw, idx);
-    if (c != 95) bufPushByte(b, c) else ();
-    cellSet(i, idx + 1)
+    if (i < n) {
+      let c = strByteAt(raw, i);
+      if (c != 95) bufPushByte(b, c) else ();
+      continue(i + 1)
+    } else ()
   };
   bufToString(b)
 }
@@ -365,36 +333,28 @@ verified def parseRadixInt64(digits: String, radix: Int): Result Int64 String = 
   if (radix < 2 || radix > 16) Err("invalid radix")
   else if (n == 0) Err("empty radix integer")
   else {
-    let acc = cellNew(intToI64(0));
     let rad64 = intToI64(radix);
     let maxI64 = (intToI64(2147483647) << 32) | ((intToI64(65535) << 16) | intToI64(65535));
     let maxDiv = maxI64 / rad64;
     let maxMod = maxI64 % rad64;
-    let i = cellNew(0);
-    let invalid = cellNew(false);
-    let overflow = cellNew(false);
-    while (cellGet(i) < n && !cellGet(invalid))
-      invariant 0 <= cellGet(i) && cellGet(i) <= n
+    for (i = 0, acc = intToI64(0), overflow = false)
+      invariant 0 <= i && i <= n
     {
-      let idx = cellGet(i);
-      let hv = hexVal(strByteAt(digits, idx));
-      if (hv < 0 || hv >= radix) cellSet(invalid, true)
-      else {
-        if (!cellGet(overflow)) {
+      if (i < n) {
+        let hv = hexVal(strByteAt(digits, i));
+        if (hv < 0 || hv >= radix) Err("invalid radix integer: " + digits)
+        else if (overflow) continue(i + 1, acc, true)
+        else {
           let d64 = intToI64(hv);
-          let cur = cellGet(acc);
-          if (cur > maxDiv || (cur == maxDiv && d64 > maxMod)) {
-            cellSet(overflow, true)
+          if (acc > maxDiv || (acc == maxDiv && d64 > maxMod)) {
+            continue(i + 1, acc, true)
           } else {
-            cellSet(acc, cur * rad64 + d64)
+            continue(i + 1, acc * rad64 + d64, false)
           }
-        } else ();
-        cellSet(i, idx + 1)
-      }
-    };
-    if (cellGet(invalid)) Err("invalid radix integer: " + digits)
-    else if (cellGet(overflow)) Err("integer overflow: " + digits)
-    else Ok(cellGet(acc))
+        }
+      } else if (overflow) Err("integer overflow: " + digits)
+      else Ok(acc)
+    }
   }
 }
 
@@ -432,27 +392,21 @@ def parseBareValue(s: ByteCursor): Result Value ParseFail = {
     } else if (clean == "nan" || clean == "+nan" || clean == "-nan") {
       Ok(VFloat(0.0 / 0.0))
     } else {
-      let hasFloatMarker = {
-        let i = cellNew(0);
-        let found = cellNew(false);
-        while (cellGet(i) < clen && !cellGet(found)) {
-          let b = strByteAt(clean, cellGet(i));
-          if (b == 46 || b == 101 || b == 69) cellSet(found, true) else ();
-          cellSet(i, cellGet(i) + 1)
-        };
-        cellGet(found)
+      let hasFloatMarker = for (i = 0) {
+        if (i < clen) {
+          let b = strByteAt(clean, i);
+          if (b == 46 || b == 101 || b == 69) true
+          else continue(i + 1)
+        } else false
       };
       let hasDateDashOrColon = if (clen <= 1) false else {
-        let i = cellNew(1);
-        let found = cellNew(false);
-        while (cellGet(i) < clen && !cellGet(found)) {
-          let b = strByteAt(clean, cellGet(i));
-          if (b == 58 || (b == 45 && strByteAt(clean, cellGet(i) - 1) != 101 && strByteAt(clean, cellGet(i) - 1) != 69)) {
-            cellSet(found, true)
-          } else ();
-          cellSet(i, cellGet(i) + 1)
-        };
-        cellGet(found)
+        for (i = 1) {
+          if (i < clen) {
+            let b = strByteAt(clean, i);
+            if (b == 58 || (b == 45 && strByteAt(clean, i - 1) != 101 && strByteAt(clean, i - 1) != 69)) true
+            else continue(i + 1)
+          } else false
+        }
       };
       if (hasDateDashOrColon) {
         Ok(VStr(raw))
@@ -595,89 +549,58 @@ def parseTomlValue(s: ByteCursor): Result Value ParseFail = {
     Ok(VStr(parseLiteralString(s)?))
   } else if (c == 91) {
     let _ = byteBump(s);
-    let elems = cellNew(Nil);
-    let done = cellNew(false);
-    let errCell: Cell (Option ParseFail) = cellNew(None);
-    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+    for (elems = Nil) {
       skipTomlWsAndComments(s);
       if (bytePeek(s) == 93) {
         let _ = byteBump(s);
-        cellSet(done, true)
+        Ok(VArr(listRev(elems)))
       } else {
-        match parseTomlValue(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(v) -> {
-            cellSet(elems, Cons(v, cellGet(elems)));
-            skipTomlWsAndComments(s);
-            if (bytePeek(s) == 44) {
-              let _ = byteBump(s);
-              ()
-            } else if (bytePeek(s) == 93) {
-              let _ = byteBump(s);
-              cellSet(done, true)
-            } else {
-              let _ = byteFail(s, "',' or ']' in TOML array");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            }
-          },
+        let v = parseTomlValue(s)?;
+        let nextElems = Cons(v, elems);
+        skipTomlWsAndComments(s);
+        if (bytePeek(s) == 44) {
+          let _ = byteBump(s);
+          continue(nextElems)
+        } else if (bytePeek(s) == 93) {
+          let _ = byteBump(s);
+          Ok(VArr(listRev(nextElems)))
+        } else {
+          byteFail(s, "',' or ']' in TOML array")
         }
       }
-    };
-    match cellGet(errCell) {
-      Some(e) -> Err(e),
-      None -> Ok(VArr(listRev(cellGet(elems)))),
     }
   } else if (c == 123) {
     let _ = byteBump(s);
-    let fields = cellNew(Nil);
-    let done = cellNew(false);
-    let errCell: Cell (Option ParseFail) = cellNew(None);
-    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+    for (fields = Nil) {
       skipTomlWsAndComments(s);
       if (bytePeek(s) == 125) {
         let _ = byteBump(s);
-        cellSet(done, true)
+        Ok(VObj(fields))
       } else {
-        match parseDottedKey(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(kpath) -> {
-            skipTomlInlineWs(s);
-            if (bytePeek(s) != 61) {
-              let _ = byteFail(s, "'=' in TOML inline table");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            } else {
-              let _ = byteBump(s);
-              match parseTomlValue(s) {
-                Err(e2) -> cellSet(errCell, Some(e2)),
-                Ok(val) -> match insertAtPath(cellGet(fields), kpath, val) {
-                  Err(ie) -> {
-                    let _ = byteFail(s, ie);
-                    cellSet(errCell, Some(ParseFail(bytePos(s))))
-                  },
-                  Ok(nf) -> {
-                    cellSet(fields, nf);
-                    skipTomlWsAndComments(s);
-                    if (bytePeek(s) == 44) {
-                      let _ = byteBump(s);
-                      ()
-                    } else if (bytePeek(s) == 125) {
-                      let _ = byteBump(s);
-                      cellSet(done, true)
-                    } else {
-                      let _ = byteFail(s, "',' or '}' in TOML inline table");
-                      cellSet(errCell, Some(ParseFail(bytePos(s))))
-                    }
-                  },
-                },
+        let kpath = parseDottedKey(s)?;
+        skipTomlInlineWs(s);
+        if (bytePeek(s) != 61) {
+          byteFail(s, "'=' in TOML inline table")
+        } else {
+          let _ = byteBump(s);
+          let val = parseTomlValue(s)?;
+          match insertAtPath(fields, kpath, val) {
+            Err(ie) -> byteFail(s, ie),
+            Ok(nf) -> {
+              skipTomlWsAndComments(s);
+              if (bytePeek(s) == 44) {
+                let _ = byteBump(s);
+                continue(nf)
+              } else if (bytePeek(s) == 125) {
+                let _ = byteBump(s);
+                Ok(VObj(nf))
+              } else {
+                byteFail(s, "',' or '}' in TOML inline table")
               }
-            }
-          },
+            },
+          }
         }
       }
-    };
-    match cellGet(errCell) {
-      Some(e) -> Err(e),
-      None -> Ok(VObj(cellGet(fields))),
     }
   } else {
     parseBareValue(s)
@@ -693,110 +616,61 @@ def skipUtf8Bom(s: ByteCursor): Void = {
 
 def parseTomlDocument(s: ByteCursor): Result Value ParseFail = {
   skipUtf8Bom(s);
-  let rootFields: Cell (List (String, Value)) = cellNew(Nil);
-  let curPrefix: Cell (List String) = cellNew(Nil);
-  let errCell: Cell (Option ParseFail) = cellNew(None);
-
-  while ({
+  let initFields: List (String, Value) = Nil;
+  let initPrefix: List String = Nil;
+  for (rootFields = initFields, curPrefix = initPrefix) {
     skipTomlWsAndComments(s);
-    bytePeek(s) >= 0 && match cellGet(errCell) { None -> true, Some(_) -> false }
-  }) {
-    if (bytePeek(s) == 91) {
+    if (bytePeek(s) < 0) {
+      eof(s)?;
+      Ok(VObj(rootFields))
+    } else if (bytePeek(s) == 91) {
       if (peekAt(s, 1) == 91) {
         let _ = byteBump(s);
         let _ = byteBump(s);
-        match parseDottedKey(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(hdr) -> {
-            skipTomlInlineWs(s);
-            if (bytePeek(s) == 93 && peekAt(s, 1) == 93) {
-              let _ = byteBump(s);
-              let _ = byteBump(s);
-              match expectLineEndOrEof(s) {
-                Err(le) -> cellSet(errCell, Some(le)),
-                Ok(_) -> match appendArrayTablePath(cellGet(rootFields), hdr) {
-                  Err(ae) -> {
-                    let _ = byteFail(s, ae);
-                    cellSet(errCell, Some(ParseFail(bytePos(s))))
-                  },
-                  Ok(nf) -> {
-                    cellSet(rootFields, nf);
-                    cellSet(curPrefix, hdr)
-                  },
-                },
-              }
-            } else {
-              let _ = byteFail(s, "closing ']]'");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            }
-          },
+        let hdr = parseDottedKey(s)?;
+        skipTomlInlineWs(s);
+        if (bytePeek(s) == 93 && peekAt(s, 1) == 93) {
+          let _ = byteBump(s);
+          let _ = byteBump(s);
+          expectLineEndOrEof(s)?;
+          match appendArrayTablePath(rootFields, hdr) {
+            Err(ae) -> byteFail(s, ae),
+            Ok(nf) -> continue(nf, hdr),
+          }
+        } else {
+          byteFail(s, "closing ']]'")
         }
       } else {
         let _ = byteBump(s);
-        match parseDottedKey(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(hdr) -> {
-            skipTomlInlineWs(s);
-            if (bytePeek(s) == 93) {
-              let _ = byteBump(s);
-              match expectLineEndOrEof(s) {
-                Err(le) -> cellSet(errCell, Some(le)),
-                Ok(_) -> match ensureTablePath(cellGet(rootFields), hdr) {
-                  Err(te) -> {
-                    let _ = byteFail(s, te);
-                    cellSet(errCell, Some(ParseFail(bytePos(s))))
-                  },
-                  Ok(nf) -> {
-                    cellSet(rootFields, nf);
-                    cellSet(curPrefix, hdr)
-                  },
-                },
-              }
-            } else {
-              let _ = byteFail(s, "closing ']'");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            }
-          },
+        let hdr = parseDottedKey(s)?;
+        skipTomlInlineWs(s);
+        if (bytePeek(s) == 93) {
+          let _ = byteBump(s);
+          expectLineEndOrEof(s)?;
+          match ensureTablePath(rootFields, hdr) {
+            Err(te) -> byteFail(s, te),
+            Ok(nf) -> continue(nf, hdr),
+          }
+        } else {
+          byteFail(s, "closing ']'")
         }
       }
     } else {
-      match parseDottedKey(s) {
-        Err(e) -> cellSet(errCell, Some(e)),
-        Ok(relKey) -> {
-          skipTomlInlineWs(s);
-          if (bytePeek(s) != 61) {
-            let _ = byteFail(s, "'=' after TOML key");
-            cellSet(errCell, Some(ParseFail(bytePos(s))))
-          } else {
-            let _ = byteBump(s);
-            match parseTomlValue(s) {
-              Err(ve) -> cellSet(errCell, Some(ve)),
-              Ok(val) -> match expectLineEndOrEof(s) {
-                Err(le) -> cellSet(errCell, Some(le)),
-                Ok(_) -> {
-                  let fullPath = listAppend(cellGet(curPrefix), relKey);
-                  match insertAtPath(cellGet(rootFields), fullPath, val) {
-                    Err(ie) -> {
-                      let _ = byteFail(s, ie);
-                      cellSet(errCell, Some(ParseFail(bytePos(s))))
-                    },
-                    Ok(nf) -> cellSet(rootFields, nf),
-                  }
-                },
-              },
-            }
-          }
-        },
+      let relKey = parseDottedKey(s)?;
+      skipTomlInlineWs(s);
+      if (bytePeek(s) != 61) {
+        byteFail(s, "'=' after TOML key")
+      } else {
+        let _ = byteBump(s);
+        let val = parseTomlValue(s)?;
+        expectLineEndOrEof(s)?;
+        let fullPath = listAppend(curPrefix, relKey);
+        match insertAtPath(rootFields, fullPath, val) {
+          Err(ie) -> byteFail(s, ie),
+          Ok(nf) -> continue(nf, curPrefix),
+        }
       }
     }
-  };
-
-  match cellGet(errCell) {
-    Some(e) -> Err(e),
-    None -> {
-      eof(s)?;
-      Ok(VObj(cellGet(rootFields)))
-    },
   }
 }
 
@@ -828,15 +702,14 @@ verified def isValidBareKey(k: String): Bool = {
   let n = strLen(k);
   if (n == 0) false
   else {
-    let i = cellNew(0);
-    let ok = cellNew(true);
-    while (cellGet(i) < n && cellGet(ok))
-      invariant 0 <= cellGet(i) && cellGet(i) <= n
+    for (i = 0)
+      invariant 0 <= i && i <= n
     {
-      if (!isBareKeyByte(strByteAt(k, cellGet(i)))) cellSet(ok, false) else ();
-      cellSet(i, cellGet(i) + 1)
-    };
-    cellGet(ok)
+      if (i < n) {
+        if (!isBareKeyByte(strByteAt(k, i))) false
+        else continue(i + 1)
+      } else true
+    }
   }
 }
 
@@ -846,27 +719,27 @@ verified def hexUpperByte(nib: Int): Int =
 verified def emitTomlString(b: StringBuf, s: String): Void = {
   bufPushByte(b, 34);
   let n = strLen(s);
-  let i = cellNew(0);
-  while (cellGet(i) < n)
-    invariant 0 <= cellGet(i) && cellGet(i) <= n
+  for (i = 0)
+    invariant 0 <= i && i <= n
   {
-    let idx = cellGet(i);
-    let c = strByteAt(s, idx);
-    if (c == 34) bufPushStr(b, "\\\"")
-    else if (c == 92) bufPushStr(b, "\\\\")
-    else if (c == 8) bufPushStr(b, "\\b")
-    else if (c == 12) bufPushStr(b, "\\f")
-    else if (c == 10) bufPushStr(b, "\\n")
-    else if (c == 13) bufPushStr(b, "\\r")
-    else if (c == 9) bufPushStr(b, "\\t")
-    else if (c < 32) {
-      bufPushStr(b, "\\u00");
-      bufPushByte(b, hexUpperByte((c >>> 4) & 15));
-      bufPushByte(b, hexUpperByte(c & 15))
-    } else {
-      bufPushByte(b, c)
-    };
-    cellSet(i, idx + 1)
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) bufPushStr(b, "\\\"")
+      else if (c == 92) bufPushStr(b, "\\\\")
+      else if (c == 8) bufPushStr(b, "\\b")
+      else if (c == 12) bufPushStr(b, "\\f")
+      else if (c == 10) bufPushStr(b, "\\n")
+      else if (c == 13) bufPushStr(b, "\\r")
+      else if (c == 9) bufPushStr(b, "\\t")
+      else if (c < 32) {
+        bufPushStr(b, "\\u00");
+        bufPushByte(b, hexUpperByte((c >>> 4) & 15));
+        bufPushByte(b, hexUpperByte(c & 15))
+      } else {
+        bufPushByte(b, c)
+      };
+      continue(i + 1)
+    } else ()
   };
   bufPushByte(b, 34)
 }
@@ -880,32 +753,23 @@ verified def formatTomlKey(k: String): String =
   }
 
 verified def formatKeyPath(path: List String): String = {
-  let parts = cellNew(Nil);
-  let cur = cellNew(path);
-  while (match cellGet(cur) { Nil -> false, _ -> true }) {
-    match cellGet(cur) {
-      Cons(h, t) -> {
-        cellSet(parts, listAppend(cellGet(parts), [formatTomlKey(h)]));
-        cellSet(cur, t)
-      },
-      Nil -> (),
+  let partsRev = for (cur = path, acc = Nil) {
+    match cur {
+      Cons(h, t) -> continue(t, Cons(formatTomlKey(h), acc)),
+      Nil -> acc,
     }
   };
-  strJoin(cellGet(parts), ".")
+  strJoin(listRev(partsRev), ".")
 }
 
 def isArrayOfNonEmptyObjs(xs: List Value): Bool = match xs {
   Nil -> false,
-  _ -> {
-    let cur = cellNew(xs);
-    let allObj = cellNew(true);
-    while (match cellGet(cur) { Nil -> false, _ -> cellGet(allObj) }) {
-      match cellGet(cur) {
-        Cons(VObj(_), r) -> cellSet(cur, r),
-        _ -> cellSet(allObj, false),
-      }
-    };
-    cellGet(allObj)
+  _ -> for (cur = xs) {
+    match cur {
+      Nil -> true,
+      Cons(VObj(_), r) -> continue(r),
+      _ -> false,
+    }
   },
 }
 
@@ -927,14 +791,12 @@ verified def emitInlineValue(b: StringBuf, v: Value): Void = match v {
   VStr(s) -> emitTomlString(b, s),
   VArr(xs) -> {
     bufPushByte(b, 91);
-    let cur = cellNew(xs);
-    let first = cellNew(true);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-      match cellGet(cur) {
+    for (cur = xs, first = true) {
+      match cur {
         Cons(h, t) -> {
-          if (!cellGet(first)) bufPushStr(b, ", ") else cellSet(first, false);
+          if (!first) bufPushStr(b, ", ") else ();
           emitInlineValue(b, h);
-          cellSet(cur, t)
+          continue(t, false)
         },
         Nil -> (),
       }
@@ -943,21 +805,20 @@ verified def emitInlineValue(b: StringBuf, v: Value): Void = match v {
   },
   VObj(fs) -> {
     bufPushStr(b, "{ ");
-    let cur = cellNew(fs);
-    let first = cellNew(true);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-      match cellGet(cur) {
+    for (cur = fs, first = true) {
+      match cur {
         Cons((k, val), t) -> {
-          match val {
-            VNull -> (),
+          let nextFirst = match val {
+            VNull -> first,
             _ -> {
-              if (!cellGet(first)) bufPushStr(b, ", ") else cellSet(first, false);
+              if (!first) bufPushStr(b, ", ") else ();
               bufPushStr(b, formatTomlKey(k));
               bufPushStr(b, " = ");
-              emitInlineValue(b, val)
+              emitInlineValue(b, val);
+              false
             },
           };
-          cellSet(cur, t)
+          continue(t, nextFirst)
         },
         Nil -> (),
       }
@@ -986,19 +847,13 @@ verified def isInlineInTable(prefix: List String, v: Value): Bool = match v {
 }
 
 def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value), needBlank: Cell Bool): Void = {
-  let hasInline = {
-    let c = cellNew(fields);
-    let found = cellNew(false);
-    while (match cellGet(c) { Nil -> false, _ -> !cellGet(found) }) {
-      match cellGet(c) {
-        Cons((_, val), r) -> {
-          if (isInlineInTable(prefix, val)) cellSet(found, true) else ();
-          cellSet(c, r)
-        },
-        Nil -> (),
-      }
-    };
-    cellGet(found)
+  let hasInline = for (c = fields) {
+    match c {
+      Cons((_, val), r) ->
+        if (isInlineInTable(prefix, val)) true
+        else continue(r),
+      Nil -> false,
+    }
   };
 
   let isEmptyTable = match fields { Nil -> true, _ -> false };
@@ -1010,9 +865,8 @@ def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value
     cellSet(needBlank, true)
   } else ();
 
-  let c1 = cellNew(fields);
-  while (match cellGet(c1) { Nil -> false, _ -> true }) {
-    match cellGet(c1) {
+  for (c1 = fields) {
+    match c1 {
       Cons((k, val), r) -> {
         if (isInlineInTable(prefix, val)) {
           bufPushStr(b, formatTomlKey(k));
@@ -1021,36 +875,33 @@ def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value
           bufPushByte(b, 10);
           cellSet(needBlank, true)
         } else ();
-        cellSet(c1, r)
+        continue(r)
       },
       Nil -> (),
     }
   };
 
-  let c2 = cellNew(fields);
-  while (match cellGet(c2) { Nil -> false, _ -> true }) {
-    match cellGet(c2) {
+  for (c2 = fields) {
+    match c2 {
       Cons((k, VObj(subFs)), r) -> {
         if (!isInlineInTable(prefix, VObj(subFs))) {
           emitTableBody(b, listAppend(prefix, [k]), subFs, needBlank)
         } else ();
-        cellSet(c2, r)
+        continue(r)
       },
       Cons((k, VArr(xs)), r) -> {
         if (isArrayOfNonEmptyObjs(xs)) {
           let hdrPath = listAppend(prefix, [k]);
-          let ci = cellNew(xs);
-          while (match cellGet(ci) { Nil -> false, _ -> true }) {
-            match cellGet(ci) {
+          for (ci = xs) {
+            match ci {
               Cons(VObj(itemFs), ri) -> {
                 if (cellGet(needBlank)) bufPushByte(b, 10) else ();
                 bufPushStr(b, "[[");
                 bufPushStr(b, formatKeyPath(hdrPath));
                 bufPushStr(b, "]]\n");
                 cellSet(needBlank, true);
-                let cf = cellNew(itemFs);
-                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                  match cellGet(cf) {
+                for (cf = itemFs) {
+                  match cf {
                     Cons((ik, iv), rf) -> {
                       match iv {
                         VNull -> (),
@@ -1061,21 +912,21 @@ def emitTableBody(b: StringBuf, prefix: List String, fields: List (String, Value
                           bufPushByte(b, 10)
                         },
                       };
-                      cellSet(cf, rf)
+                      continue(rf)
                     },
                     Nil -> (),
                   }
                 };
-                cellSet(ci, ri)
+                continue(ri)
               },
-              Cons(_, ri) -> cellSet(ci, ri),
+              Cons(_, ri) -> continue(ri),
               Nil -> (),
             }
           }
         } else ();
-        cellSet(c2, r)
+        continue(r)
       },
-      Cons(_, r) -> cellSet(c2, r),
+      Cons(_, r) -> continue(r),
       Nil -> (),
     }
   }
@@ -1145,41 +996,31 @@ verified def cleanValueOpt(v: Value): Option Value = match v {
   VNull -> None,
   VObj(fs) -> Some(VObj(cleanObjFields(fs))),
   VArr(xs) -> {
-    let out = cellNew(Nil);
-    let cur = cellNew(xs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-      match cellGet(cur) {
-        Cons(h, r) -> {
-          match cleanValueOpt(h) {
-            Some(ch) -> cellSet(out, Cons(ch, cellGet(out))),
-            None -> (),
-          };
-          cellSet(cur, r)
+    let out = for (cur = xs, acc = Nil) {
+      match cur {
+        Cons(h, r) -> match cleanValueOpt(h) {
+          Some(ch) -> continue(r, Cons(ch, acc)),
+          None -> continue(r, acc),
         },
-        Nil -> (),
+        Nil -> acc,
       }
     };
-    Some(VArr(listRev(cellGet(out))))
+    Some(VArr(listRev(out)))
   },
   other -> Some(other),
 }
 
 verified def cleanObjFields(fs: List (String, Value)): List (String, Value) = {
-  let out = cellNew(Nil);
-  let cur = cellNew(fs);
-  while (match cellGet(cur) { Nil -> false, _ -> true }) {
-    match cellGet(cur) {
-      Cons((k, v), r) -> {
-        match cleanValueOpt(v) {
-          Some(cv) -> cellSet(out, Cons((k, cv), cellGet(out))),
-          None -> (),
-        };
-        cellSet(cur, r)
+  let out = for (cur = fs, acc = Nil) {
+    match cur {
+      Cons((k, v), r) -> match cleanValueOpt(v) {
+        Some(cv) -> continue(r, Cons((k, cv), acc)),
+        None -> continue(r, acc),
       },
-      Nil -> (),
+      Nil -> acc,
     }
   };
-  listRev(cellGet(out))
+  listRev(out)
 }
 
 verified def tomlValEq(a: Value, b: Value): Bool = match (a, b) {
@@ -1249,29 +1090,24 @@ verified def nthValue(xs: List Value, idx: Int): Option Value = match xs {
 
 verified def isArrayOfAnyObjs(xs: List Value): Bool = match xs {
   Nil -> false,
-  _ -> {
-    let cur = cellNew(xs);
-    let ok = cellNew(true);
-    while (match cellGet(cur) { Nil -> false, _ -> cellGet(ok) }) {
-      match cellGet(cur) {
-        Cons(VObj(_), r) -> cellSet(cur, r),
-        _ -> cellSet(ok, false),
-      }
-    };
-    cellGet(ok)
+  _ -> for (cur = xs) {
+    match cur {
+      Nil -> true,
+      Cons(VObj(_), r) -> continue(r),
+      _ -> false,
+    }
   },
 }
 
 verified def findLineStart(raw: String, pos: Int): Int = {
   let n = strLen(raw);
   let initPos = if (pos < 0) 0 else if (pos > n) n else pos;
-  let i = cellNew(initPos);
-  while (cellGet(i) > 0 && isHorizWs(strByteAt(raw, cellGet(i) - 1)))
-    invariant 0 <= cellGet(i) && cellGet(i) <= n
+  for (i = initPos)
+    invariant 0 <= i && i <= n
   {
-    cellSet(i, cellGet(i) - 1)
-  };
-  cellGet(i)
+    if (i > 0 && isHorizWs(strByteAt(raw, i - 1))) continue(i - 1)
+    else i
+  }
 }
 
 verified def bumpArrCount(counts: List (List String, Int), hdr: List String): (Int, List (List String, Int)) = match counts {
@@ -1291,130 +1127,92 @@ verified def lookupArrCount(counts: List (List String, Int), hdr: List String): 
 
 def scanTomlSectionsParser(s: ByteCursor): Result (List TomlSec, List (List String, Int)) ParseFail = {
   skipUtf8Bom(s);
-  let secsRev: Cell (List TomlSec) = cellNew(Nil);
-  let curKind: Cell SecKind = cellNew(SecRoot);
-  let curSecStart = cellNew(0);
-  let curBodyStart = cellNew(bytePos(s));
-  let curKvs: Cell (List KvSpan) = cellNew(Nil);
-  let arrCounts: Cell (List (List String, Int)) = cellNew(Nil);
-  let errCell: Cell (Option ParseFail) = cellNew(None);
+  let initSecs: List TomlSec = Nil;
+  let initKvs: List KvSpan = Nil;
+  let initArrCounts: List (List String, Int) = Nil;
   let raw = byteSrc(s);
 
-  while ({
+  for (
+    secsRev = initSecs,
+    curKind = SecRoot,
+    curSecStart = 0,
+    curBodyStart = bytePos(s),
+    curKvs = initKvs,
+    arrCounts = initArrCounts
+  ) {
     skipTomlWsAndComments(s);
-    bytePeek(s) >= 0 && match cellGet(errCell) { None -> true, Some(_) -> false }
-  }) {
-    let tokPos = bytePos(s);
-    let lStart = findLineStart(raw, tokPos);
-    if (bytePeek(s) == 91) {
-      cellSet(secsRev, Cons(MkTomlSec {
-        kind: cellGet(curKind),
-        secStart: cellGet(curSecStart),
-        bodyStart: cellGet(curBodyStart),
-        secEnd: lStart,
-        kvs: listRev(cellGet(curKvs)),
-      }, cellGet(secsRev)));
-      cellSet(curKvs, Nil);
+    if (bytePeek(s) < 0) {
+      let finalSecs = listRev(Cons(MkTomlSec {
+        kind: curKind,
+        secStart: curSecStart,
+        bodyStart: curBodyStart,
+        secEnd: byteLen(s),
+        kvs: listRev(curKvs),
+      }, secsRev));
+      Ok((finalSecs, arrCounts))
+    } else {
+      let tokPos = bytePos(s);
+      let lStart = findLineStart(raw, tokPos);
+      if (bytePeek(s) == 91) {
+        let nextSecs = Cons(MkTomlSec {
+          kind: curKind,
+          secStart: curSecStart,
+          bodyStart: curBodyStart,
+          secEnd: lStart,
+          kvs: listRev(curKvs),
+        }, secsRev);
 
-      if (peekAt(s, 1) == 91) {
-        let _ = byteBump(s);
-        let _ = byteBump(s);
-        match parseDottedKey(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(hdr) -> {
-            skipTomlInlineWs(s);
-            if (bytePeek(s) == 93 && peekAt(s, 1) == 93) {
-              let _ = byteBump(s);
-              let _ = byteBump(s);
-              match expectLineEndOrEof(s) {
-                Err(le) -> cellSet(errCell, Some(le)),
-                Ok(_) -> {
-                  let (idx, nc) = bumpArrCount(cellGet(arrCounts), hdr);
-                  cellSet(arrCounts, nc);
-                  cellSet(curKind, SecArrTable(hdr, idx));
-                  cellSet(curSecStart, lStart);
-                  cellSet(curBodyStart, bytePos(s))
-                },
-              }
-            } else {
-              let _ = byteFail(s, "closing ']]'");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            }
-          },
+        if (peekAt(s, 1) == 91) {
+          let _ = byteBump(s);
+          let _ = byteBump(s);
+          let hdr = parseDottedKey(s)?;
+          skipTomlInlineWs(s);
+          if (bytePeek(s) == 93 && peekAt(s, 1) == 93) {
+            let _ = byteBump(s);
+            let _ = byteBump(s);
+            expectLineEndOrEof(s)?;
+            let (idx, nc) = bumpArrCount(arrCounts, hdr);
+            continue(nextSecs, SecArrTable(hdr, idx), lStart, bytePos(s), Nil, nc)
+          } else {
+            byteFail(s, "closing ']]'")
+          }
+        } else {
+          let _ = byteBump(s);
+          let hdr = parseDottedKey(s)?;
+          skipTomlInlineWs(s);
+          if (bytePeek(s) == 93) {
+            let _ = byteBump(s);
+            expectLineEndOrEof(s)?;
+            continue(nextSecs, SecTable(hdr), lStart, bytePos(s), Nil, arrCounts)
+          } else {
+            byteFail(s, "closing ']'")
+          }
         }
       } else {
-        let _ = byteBump(s);
-        match parseDottedKey(s) {
-          Err(e) -> cellSet(errCell, Some(e)),
-          Ok(hdr) -> {
-            skipTomlInlineWs(s);
-            if (bytePeek(s) == 93) {
-              let _ = byteBump(s);
-              match expectLineEndOrEof(s) {
-                Err(le) -> cellSet(errCell, Some(le)),
-                Ok(_) -> {
-                  cellSet(curKind, SecTable(hdr));
-                  cellSet(curSecStart, lStart);
-                  cellSet(curBodyStart, bytePos(s))
-                },
-              }
-            } else {
-              let _ = byteFail(s, "closing ']'");
-              cellSet(errCell, Some(ParseFail(bytePos(s))))
-            }
-          },
+        let relKey = parseDottedKey(s)?;
+        skipTomlInlineWs(s);
+        if (bytePeek(s) != 61) {
+          byteFail(s, "'=' after TOML key")
+        } else {
+          let _ = byteBump(s);
+          skipTomlInlineWs(s);
+          let vStart = bytePos(s);
+          let oldV = parseTomlValue(s)?;
+          let vEnd = bytePos(s);
+          expectLineEndOrEof(s)?;
+          let lEnd = bytePos(s);
+          let kv = MkKvSpan {
+            relKey: relKey,
+            oldVal: oldV,
+            lineStart: lStart,
+            valStart: vStart,
+            valEnd: vEnd,
+            lineEnd: lEnd,
+          };
+          continue(secsRev, curKind, curSecStart, curBodyStart, Cons(kv, curKvs), arrCounts)
         }
       }
-    } else {
-      match parseDottedKey(s) {
-        Err(e) -> cellSet(errCell, Some(e)),
-        Ok(relKey) -> {
-          skipTomlInlineWs(s);
-          if (bytePeek(s) != 61) {
-            let _ = byteFail(s, "'=' after TOML key");
-            cellSet(errCell, Some(ParseFail(bytePos(s))))
-          } else {
-            let _ = byteBump(s);
-            skipTomlInlineWs(s);
-            let vStart = bytePos(s);
-            match parseTomlValue(s) {
-              Err(ve) -> cellSet(errCell, Some(ve)),
-              Ok(oldV) -> {
-                let vEnd = bytePos(s);
-                match expectLineEndOrEof(s) {
-                  Err(le) -> cellSet(errCell, Some(le)),
-                  Ok(_) -> {
-                    let lEnd = bytePos(s);
-                    cellSet(curKvs, Cons(MkKvSpan {
-                      relKey: relKey,
-                      oldVal: oldV,
-                      lineStart: lStart,
-                      valStart: vStart,
-                      valEnd: vEnd,
-                      lineEnd: lEnd,
-                    }, cellGet(curKvs)))
-                  },
-                }
-              },
-            }
-          }
-        },
-      }
     }
-  };
-
-  match cellGet(errCell) {
-    Some(e) -> Err(e),
-    None -> {
-      let finalSecs = listRev(Cons(MkTomlSec {
-        kind: cellGet(curKind),
-        secStart: cellGet(curSecStart),
-        bodyStart: cellGet(curBodyStart),
-        secEnd: byteLen(s),
-        kvs: listRev(cellGet(curKvs)),
-      }, cellGet(secsRev)));
-      Ok((finalSecs, cellGet(arrCounts)))
-    },
   }
 }
 
@@ -1489,16 +1287,15 @@ def emitArrTableBlock(b: StringBuf, hdrPath: List String, itemFs: List (String, 
   bufPushStr(b, formatKeyPath(hdrPath));
   bufPushStr(b, "]]\n");
   cellSet(lastEmittedNl, true);
-  let cf = cellNew(itemFs);
-  while (match cellGet(cf) { Nil -> false, _ -> true }) {
-    match cellGet(cf) {
+  for (cf = itemFs) {
+    match cf {
       Cons((ik, iv), rf) -> {
         bufPushStr(b, formatTomlKey(ik));
         bufPushStr(b, " = ");
         emitInlineValue(b, iv);
         bufPushByte(b, 10);
         cellSet(lastEmittedNl, true);
-        cellSet(cf, rf)
+        continue(rf)
       },
       Nil -> (),
     }
@@ -1523,9 +1320,8 @@ pub def patch(raw: String, next: Value): Result String String = {
     let out = bufNew();
     let lastNl = cellNew(true);
 
-    let cs = cellNew(allSecs);
-    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-      match cellGet(cs) {
+    for (cs = allSecs) {
+      match cs {
         Cons(sec, restSecs) -> {
           match sec.kind {
             SecArrTable(hdrPath, idx) -> {
@@ -1539,15 +1335,12 @@ pub def patch(raw: String, next: Value): Result String String = {
                       Some(VObj(ifs)) -> ifs,
                       _ -> Nil,
                     };
-                    let remItem: Cell (List (String, Value)) = cellNew(itemFs);
                     pushRawSlice(out, raw, sec.secStart, sec.bodyStart, lastNl);
-                    let cursor = cellNew(sec.bodyStart);
-                    let ckv = cellNew(sec.kvs);
-                    while (match cellGet(ckv) { Nil -> false, _ -> true }) {
-                      match cellGet(ckv) {
+                    let (finalCursor, extraItemFs) = for (ckv = sec.kvs, cursor = sec.bodyStart, remItem = itemFs) {
+                      match ckv {
                         Cons(kv, rkv) -> {
-                          pushRawSlice(out, raw, cellGet(cursor), kv.lineStart, lastNl);
-                          match lookupAtPath(itemFs, kv.relKey) {
+                          pushRawSlice(out, raw, cursor, kv.lineStart, lastNl);
+                          let nextRem = match lookupAtPath(itemFs, kv.relKey) {
                             Some(nv) -> {
                               if (tomlValEq(kv.oldVal, nv)) {
                                 pushRawSlice(out, raw, kv.lineStart, kv.lineEnd, lastNl)
@@ -1557,30 +1350,27 @@ pub def patch(raw: String, next: Value): Result String String = {
                                 cellSet(lastNl, false);
                                 pushRawSlice(out, raw, kv.valEnd, kv.lineEnd, lastNl)
                               };
-                              cellSet(remItem, deleteAtPath(cellGet(remItem), kv.relKey))
+                              deleteAtPath(remItem, kv.relKey)
                             },
-                            None -> (),
+                            None -> remItem,
                           };
-                          cellSet(cursor, kv.lineEnd);
-                          cellSet(ckv, rkv)
+                          continue(rkv, kv.lineEnd, nextRem)
                         },
-                        Nil -> (),
+                        Nil -> (cursor, remItem),
                       }
                     };
-                    let extraItemFs = cellGet(remItem);
                     match extraItemFs {
                       Cons(_, _) -> {
                         ensureEndsWithNewline(out, lastNl);
-                        let ce = cellNew(extraItemFs);
-                        while (match cellGet(ce) { Nil -> false, _ -> true }) {
-                          match cellGet(ce) {
+                        for (ce = extraItemFs) {
+                          match ce {
                             Cons((ek, ev), re) -> {
                               bufPushStr(out, formatTomlKey(ek));
                               bufPushStr(out, " = ");
                               emitInlineValue(out, ev);
                               bufPushByte(out, 10);
                               cellSet(lastNl, true);
-                              cellSet(ce, re)
+                              continue(re)
                             },
                             Nil -> (),
                           }
@@ -1588,18 +1378,18 @@ pub def patch(raw: String, next: Value): Result String String = {
                       },
                       Nil -> (),
                     };
-                    pushRawSlice(out, raw, cellGet(cursor), sec.secEnd, lastNl)
+                    pushRawSlice(out, raw, finalCursor, sec.secEnd, lastNl)
                   } else ();
 
                   if (idx + 1 == totalOrig) {
-                    let appIdx = cellNew(totalOrig);
-                    while (cellGet(appIdx) < newLen) {
-                      let ai = cellGet(appIdx);
-                      match nthValue(items, ai) {
-                        Some(VObj(afs)) -> emitArrTableBlock(out, hdrPath, afs, lastNl),
-                        _ -> (),
-                      };
-                      cellSet(appIdx, ai + 1)
+                    for (ai = totalOrig) {
+                      if (ai < newLen) {
+                        match nthValue(items, ai) {
+                          Some(VObj(afs)) -> emitArrTableBlock(out, hdrPath, afs, lastNl),
+                          _ -> (),
+                        };
+                        continue(ai + 1)
+                      } else ()
                     };
                     cellSet(remRoot, deleteAtPath(cellGet(remRoot), hdrPath))
                   } else ()
@@ -1621,12 +1411,10 @@ pub def patch(raw: String, next: Value): Result String String = {
                   _ -> Nil,
                 };
                 pushRawSlice(out, raw, sec.secStart, sec.bodyStart, lastNl);
-                let cursor = cellNew(sec.bodyStart);
-                let ckv = cellNew(sec.kvs);
-                while (match cellGet(ckv) { Nil -> false, _ -> true }) {
-                  match cellGet(ckv) {
+                let finalCursor = for (ckv = sec.kvs, cursor = sec.bodyStart) {
+                  match ckv {
                     Cons(kv, rkv) -> {
-                      pushRawSlice(out, raw, cellGet(cursor), kv.lineStart, lastNl);
+                      pushRawSlice(out, raw, cursor, kv.lineStart, lastNl);
                       let fullKvPath = listAppend(tblPath, kv.relKey);
                       match lookupAtPath(tblFs, kv.relKey) {
                         Some(nv) if (canPatchValueInline(kv.oldVal, nv)) -> {
@@ -1642,10 +1430,9 @@ pub def patch(raw: String, next: Value): Result String String = {
                         },
                         _ -> (),
                       };
-                      cellSet(cursor, kv.lineEnd);
-                      cellSet(ckv, rkv)
+                      continue(rkv, kv.lineEnd)
                     },
-                    Nil -> (),
+                    Nil -> cursor,
                   }
                 };
 
@@ -1654,9 +1441,8 @@ pub def patch(raw: String, next: Value): Result String String = {
                   Some(VObj(rfs)) -> rfs,
                   _ -> Nil,
                 };
-                let cf = cellNew(remTblFs);
-                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                  match cellGet(cf) {
+                for (cf = remTblFs) {
+                  match cf {
                     Cons((fk, fv), rf) -> {
                       let childPath = listAppend(tblPath, [fk]);
                       if (!rawMentionsPrefix(allSecs, childPath)) {
@@ -1678,7 +1464,7 @@ pub def patch(raw: String, next: Value): Result String String = {
                           cellSet(remRoot, deleteAtPath(cellGet(remRoot), childPath))
                         } else ()
                       } else ();
-                      cellSet(cf, rf)
+                      continue(rf)
                     },
                     Nil -> (),
                   }
@@ -1691,11 +1477,11 @@ pub def patch(raw: String, next: Value): Result String String = {
                   }
                 } else ();
 
-                pushRawSlice(out, raw, cellGet(cursor), sec.secEnd, lastNl)
+                pushRawSlice(out, raw, finalCursor, sec.secEnd, lastNl)
               } else ()
             },
           };
-          cellSet(cs, restSecs)
+          continue(restSecs)
         },
         Nil -> (),
       }

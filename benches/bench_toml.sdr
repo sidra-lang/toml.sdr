@@ -7,15 +7,15 @@ use toml.{parse, stringify}
 def buildLargeToml(nEntries: Int): String = {
   let b = bufNew();
   bufPushStr(b, "name = \"bench\"\nversion = \"0.1.0\"\n\n[deps]\n");
-  let i = cellNew(0);
-  while (cellGet(i) < nEntries) {
-    let idx = cellGet(i);
-    bufPushStr(b, "pkg_");
-    bufPushStr(b, intToStr(idx));
-    bufPushStr(b, " = { git = \"github.com/sidra-lang/pkg_");
-    bufPushStr(b, intToStr(idx));
-    bufPushStr(b, "\", version = \"0.1.0\" }\n");
-    cellSet(i, idx + 1)
+  for (idx = 0) {
+    if (idx < nEntries) {
+      bufPushStr(b, "pkg_");
+      bufPushStr(b, intToStr(idx));
+      bufPushStr(b, " = { git = \"github.com/sidra-lang/pkg_");
+      bufPushStr(b, intToStr(idx));
+      bufPushStr(b, "\", version = \"0.1.0\" }\n");
+      continue(idx + 1)
+    } else ()
   };
   bufToString(b)
 }
